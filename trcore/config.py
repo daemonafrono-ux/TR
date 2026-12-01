@@ -1,0 +1,170 @@
+"""One explicit configuration, shared by every adaptation method."""
+
+import argparse
+from dataclasses import asdict, dataclass
+import math
+from pathlib import Path
+
+from .layer_routing import LAYER_ROUTING_MODES
+
+ROOT = Path(__file__).resolve().parents[1]
+MATRIX_SHARING = ("separate", "ffn_cross", "self_attn_cross", "attn_cross")
+LORA_RANKS = {"lora16": 16, "lora1": 1}
+METHODS = (*LORA_RANKS, "matrix_tr", "block_tr", "sublayer_tr")
+COMPUTE_MODES = ("dense", "uv", "grouped_uv", "icr_uv", "direct")
+TASKS = ("cwru", "cmapss", "psm", "xjtu-sy", "cwru-12k-4", "cmapss-full", "psm-old")
+
+
+@dataclass
+class Config:
+    protocol: str = "tr-clean-v1"
+    method: str = "matrix_tr"
+    sharing: str = "ffn_cross"
+    block_sharing: str = "separate"
+    compute: str = "uv"
+    tr_rank: int = 4
+    tr_scale: float = 1.0
+    task_layer_cores: bool = False
+    layer_routing: str = "none"
+    routing_bank_size: int = 0
+    routing_temperature: float = 1.0
+    lora_rank: int | None = None
+    lora_alpha: int | None = None
+    adapter_dropout: float = 0.1
+    cross_kv_dropout: str = "shared"
+    tasks: tuple = ("cwru", "cmapss", "psm")
+    output_mode: str = "hybrid"
+    regression_weight: float = 1.0
+    model_path: str = str(ROOT / "models/t5-base")
+    data_root: str = str(ROOT / "data")
+    save_root: str = str(ROOT / "save")
+    split_manifest: str | None = None
+    validation_ratio: float = 0.2
+    seed: int = 7
+    split_seed: int | None = None
+    batch_size: int = 64
+    eval_batch_size: int = 128
+    epochs: int = 100
+    learning_rate: float = 3e-4
+    weight_decay: float = 0.01
+    warmup_ratio: float = 0.1
+    max_grad_norm: float = 1.0
+    sampling: str = "softmax_size"
+    prompt_length: int = 128
+    target_length: int = 6
+    early_stopping: bool = True
+    patience: int = 10
+    min_epochs: int = 20
+    min_delta: float = 0.001
+    balance_weight: float = 0.1
+    keep_checkpoints: int = 3
+    profile_flops: bool = False
+    teacher: bool = False
+    teacher_decay: float = 0.999
+    teacher_weight: float = 0.1
+    teacher_rampup_steps: int = 500
+    teacher_noise_std: float = 0.01
+    device: str = "cuda"
+    gpu: str | None = None
+    name: str | None = None
+
+    def validate(self):
+        if self.protocol != "tr-clean-v1":
+            raise ValueError(f"Unsupported protocol: {self.protocol}")
+        if self.method not in METHODS:
+            raise ValueError(f"method must be one of {METHODS}")
+        if self.task_layer_cores and self.method != "matrix_tr":
+            raise ValueError("--task-layer-cores currently requires matrix_tr")
+        if self.layer_routing not in LAYER_ROUTING_MODES:
+            raise ValueError(f"layer_routing must be one of {LAYER_ROUTING_MODES}")
+        if self.layer_routing != "none" and (self.method != "matrix_tr" or self.task_layer_cores):
+            raise ValueError("--layer-routing requires matrix_tr and is mutually exclusive with --task-layer-cores")
+        if type(self.routing_bank_size) is not int or self.routing_bank_size < 0:
+            raise ValueError("routing_bank_size must be an integer and nonnegative")
+        if not math.isfinite(self.routing_temperature) or self.routing_temperature <= 0:
+            raise ValueError("routing_temperature must be finite and positive")
+        if self.sharing not in MATRIX_SHARING or self.block_sharing not in {"separate", "block_cross"}:
+            raise ValueError("Invalid sharing mode")
+        if self.compute not in COMPUTE_MODES:
+            raise ValueError("Unknown compute mode")
+        if self.method == "block_tr" and self.compute == "icr_uv":
+            raise ValueError("ICR reuses identical cross-attention K/V inputs; block inputs differ. Use uv/grouped_uv/direct/dense for block_tr.")
+        if self.method == "sublayer_tr" and (self.compute == "icr_uv" or self.block_sharing != "separate"):
+            raise ValueError("sublayer_tr shares by stack and sublayer role; block_cross and K/V ICR do not apply")
+        rank = LORA_RANKS.get(self.method, 16)
+        if self.lora_rank is None:
+            self.lora_rank = rank
+        if self.method in LORA_RANKS and self.lora_rank != rank:
+            raise ValueError(f"{self.method} has fixed rank {rank}")
+        if self.lora_alpha is None:
+            self.lora_alpha = 2 * rank
+        if self.method == "matrix_tr" and self.compute == "icr_uv" and self.adapter_dropout > 0 and self.cross_kv_dropout != "shared":
+            raise ValueError("ICR with dropout requires --cross-kv-dropout shared")
+        if self.cross_kv_dropout not in {"shared", "independent"}:
+            raise ValueError("Invalid cross-K/V dropout policy")
+        if not self.tasks or len(set(self.tasks)) != len(self.tasks) or set(self.tasks) - set(TASKS):
+            raise ValueError(f"Tasks must be unique names from {TASKS}")
+        for name in ("teacher_decay", "teacher_weight", "teacher_noise_std"):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if self.teacher_decay >= 1:
+            raise ValueError("teacher_decay must be less than 1")
+        if type(self.teacher_rampup_steps) is not int or self.teacher_rampup_steps < 0:
+            raise ValueError("teacher_rampup_steps must be an integer and nonnegative")
+        if self.output_mode not in {"text", "hybrid"}:
+            raise ValueError("output_mode must be text or hybrid")
+        if self.sampling not in {"softmax_size", "proportional", "uniform", "exhaustive"}:
+            raise ValueError("Unknown sampling policy")
+        if self.device not in {"cuda", "cpu"}:
+            raise ValueError("Only single-device eager CPU/CUDA FP32 is supported")
+        if self.gpu is not None and ("," in self.gpu or not self.gpu):
+            raise ValueError("Specify one GPU index or UUID, not a device list")
+        for name in ("tr_rank", "batch_size", "eval_batch_size", "epochs", "patience", "keep_checkpoints", "prompt_length", "target_length"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be positive")
+        for name in ("tr_scale", "learning_rate", "regression_weight", "max_grad_norm", "lora_alpha"):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        for name in ("weight_decay", "min_delta", "balance_weight"):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if not 0 < self.validation_ratio < 1 or not 0 <= self.adapter_dropout < 1 or not 0 <= self.warmup_ratio < 1:
+            raise ValueError("Invalid ratio or dropout")
+        if self.seed < 0 or (self.split_seed is not None and self.split_seed < 0) or self.min_epochs < 0:
+            raise ValueError("Seeds and min_epochs must be nonnegative")
+        if self.name is not None and (not self.name or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in self.name)):
+            raise ValueError("name accepts only ASCII letters, digits, '_' and '-'")
+        for name in ("model_path", "data_root", "save_root", "split_manifest"):
+            if getattr(self, name) is not None:
+                setattr(self, name, str(Path(getattr(self, name)).expanduser().absolute()))
+        return self
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def parse_config(argv=None):
+    parser = argparse.ArgumentParser(description="Clean TR experiments; --dry-run never loads a model or trains.")
+    defaults = Config()
+    choices = {"method": METHODS, "sharing": MATRIX_SHARING, "layer_routing": LAYER_ROUTING_MODES,
+               "block_sharing": ("separate", "block_cross"), "compute": COMPUTE_MODES,
+               "output_mode": ("text", "hybrid"), "cross_kv_dropout": ("shared", "independent"),
+               "sampling": ("softmax_size", "proportional", "uniform", "exhaustive"), "device": ("cuda", "cpu")}
+    for name, value in asdict(defaults).items():
+        if name in {"protocol", "lora_rank"}:
+            continue
+        kwargs = {"default": value}
+        if isinstance(value, bool):
+            kwargs["action"] = argparse.BooleanOptionalAction
+        elif name == "tasks":
+            kwargs.update(nargs="+", choices=TASKS)
+        else:
+            kwargs["type"] = int if name in {"split_seed", "lora_alpha"} else type(value) if value is not None else str
+        if name in choices:
+            kwargs["choices"] = choices[name]
+        parser.add_argument("--" + name.replace("_", "-"), **kwargs)
+    parser.add_argument("--dry-run", action="store_true")
+    args = vars(parser.parse_args(argv))
+    dry_run = args.pop("dry_run")
+    config = Config(**args).validate()
+    return config, dry_run

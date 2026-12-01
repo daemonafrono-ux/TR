@@ -1,0 +1,330 @@
+"""Read-only NPY data, auditable holdout splits and task-homogeneous sampling."""
+
+import hashlib
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+from sklearn.model_selection import train_test_split
+import torch
+from torch.utils.data import Dataset, Sampler
+
+from .config import ROOT
+
+PROMPTS = {
+    "cwru": "Diagnose the fault based on the vibration signal: ",
+    "psm": "Detect anomaly in the server metrics: ",
+    "cmapss": "Predict the remaining useful life of the turbofan engine from sensor readings: ",
+    "xjtu-sy": "Predict the remaining useful life based on the vibration signal: ",
+}
+PROMPTS.update({"cwru-12k-4": PROMPTS["cwru"], "cmapss-full": PROMPTS["cmapss"],
+                "psm-old": PROMPTS["psm"]})
+RUL_SCALES = {"cmapss": 125.0, "cmapss-full": 125.0, "xjtu-sy": 100.0}
+CLASSIFICATION_TASKS = {"cwru", "cwru-12k-4", "psm", "psm-old"}
+CMAPSS_SUBSETS = ("FD001", "FD002", "FD003", "FD004")
+NPY_FILES = ("x_train.npy", "y_train.npy", "x_test.npy", "y_test.npy")
+
+
+def digest(path):
+    value = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(4 * 1024**2), b""):
+            value.update(block)
+    return value.hexdigest()
+
+
+def engine_split(folder, labels, ratio, seed):
+    """Preserve FD001 splits; stratify the full bundle by subset, never by window."""
+    folder = Path(folder)
+    metadata = json.loads((folder / "summary.json").read_text())
+    full = metadata["dataset"] == "C-MAPSS FULL (FD001-FD004)"
+    if not full and metadata["dataset"] != "C-MAPSS FD001":
+        raise ValueError("Expected prepared C-MAPSS FD001 or FULL (FD001-FD004)")
+    subsets = CMAPSS_SUBSETS if full else ("FD001",)
+    if full and metadata.get("subsets") != list(subsets):
+        raise ValueError("CMAPSS full subset order must be FD001, FD002, FD003, FD004")
+    candidates = ([Path(metadata["raw_dir"])] if metadata.get("raw_dir") else [])
+    candidates += [ROOT / "data/raw/cmapss_raw", folder.parent / "cmapss_raw"]
+    raw_dir = next((path for path in candidates
+                    if all((path / f"train_{subset}.txt").is_file() for subset in subsets)), None)
+    if raw_dir is None:
+        raise FileNotFoundError(f"CMAPSS raw training files not found in {candidates}")
+    paths = {subset: raw_dir / f"train_{subset}.txt" for subset in subsets}
+    raws = {subset: np.loadtxt(path, dtype=np.float32) for subset, path in paths.items()}
+    window, dim = int(metadata["window_size"]), int(metadata["target_dim"])
+    features, keys = {}, []
+    for subset, raw in raws.items():
+        if raw.ndim != 2 or raw.shape[1] - 2 > dim or not np.isfinite(raw).all():
+            raise ValueError(f"Unexpected CMAPSS raw features: {subset}")
+        features[subset] = np.pad(raw[:, 2:], ((0, 0), (0, dim - (raw.shape[1] - 2))))
+        engines = np.unique(raw[:, 0]).astype(int)
+        keys.extend((subset, int(engine)) for engine in engines)
+    # The single-subset call is exactly the historical train_test_split call.
+    if full:
+        train_keys, val_keys = train_test_split(keys, test_size=ratio, random_state=seed,
+                                               stratify=[key[0] for key in keys])
+    else:
+        train_engines, val_engines = train_test_split(
+            np.asarray([key[1] for key in keys]), test_size=ratio, random_state=seed)
+        train_keys = [("FD001", int(engine)) for engine in train_engines]
+        val_keys = [("FD001", int(engine)) for engine in val_engines]
+    train_set = set(train_keys)
+    old_mean = np.asarray(metadata["scaler"]["mean"], dtype=np.float32)
+    old_std = np.asarray(metadata["scaler"]["std"], dtype=np.float32)
+    if (old_mean.shape != (dim,) or old_std.shape != (dim,) or
+            not np.isfinite(old_mean).all() or not np.isfinite(old_std).all() or (old_std <= 0).any()):
+        raise ValueError("Invalid CMAPSS saved scaler")
+    existing = np.load(folder / "x_train.npy", mmap_mode="r")
+    if existing.shape != (len(labels), window, dim):
+        raise ValueError("CMAPSS window shape does not match labels/metadata")
+    train, val, fit = [], [], []
+    offset = 0
+    raw_hashes = {path.name: digest(path) for path in paths.values()}
+    for subset, raw in raws.items():
+        old_features = (features[subset] - old_mean) / old_std
+        for _, engine in (key for key in keys if key[0] == subset):
+            mask = raw[:, 0] == engine
+            trajectory = raw[mask]
+            if len(trajectory) < window or not np.array_equal(trajectory[:, 1], np.arange(1, len(trajectory) + 1)):
+                raise ValueError(f"Unexpected trajectory for engine {(subset, engine)}")
+            count = len(trajectory) - window + 1
+            # Check every window, including the interior and subset boundaries.
+            expected = np.lib.stride_tricks.sliding_window_view(
+                old_features[mask], window, axis=0).transpose(0, 2, 1)
+            if not np.allclose(existing[offset:offset + count], expected, rtol=1e-5, atol=1e-5):
+                raise ValueError(f"CMAPSS windows do not match raw ordering: {(subset, engine)}")
+            expected_y = np.minimum(trajectory[-1, 1] - trajectory[window - 1:, 1], metadata["rul_cap"])
+            if not np.array_equal(labels[offset:offset + count], expected_y):
+                raise ValueError("CMAPSS labels do not match raw engine/window ordering")
+            target = train if (subset, engine) in train_set else val
+            target.extend(range(offset, offset + count))
+            offset += count
+        ids = [engine for name, engine in train_keys if name == subset]
+        fit.append(features[subset][np.isin(raw[:, 0], ids)])
+    if offset != len(labels):
+        raise ValueError("CMAPSS raw trajectories do not account for every saved window")
+    if full:
+        if metadata.get("train_engines") != len(keys):
+            raise ValueError("CMAPSS training engine count differs from summary")
+        for name, value in raw_hashes.items():
+            if metadata.get("raw_sha256", {}).get(name) != value:
+                raise ValueError(f"CMAPSS raw source hash differs from summary: {name}")
+    fit = np.concatenate(fit, axis=0) if full else fit[0]
+    mean, std = fit.mean(axis=0), fit.std(axis=0)
+    std[std < 1e-8] = 1.0
+    extra = {
+        "strategy": "engine_holdout",
+        "train_engine_ids": [list(key) for key in sorted(train_keys)] if full else sorted(key[1] for key in train_keys),
+        "validation_engine_ids": [list(key) for key in sorted(val_keys)] if full else sorted(key[1] for key in val_keys),
+        "raw_source": {path.name: str(path.resolve()) for path in paths.values()} if full else str(paths["FD001"].resolve()),
+        "raw_sha256": raw_hashes if full else raw_hashes["train_FD001.txt"],
+        "normalization": {"fit": "raw cycles of training engines only", "mean": mean.tolist(),
+                          "std": std.tolist(), "scale": (old_std / std).tolist(),
+                          "shift": ((old_mean - mean) / std).tolist()},
+    }
+    if full:
+        extra.update(subsets=list(subsets), stratification="subset", engine_key=["subset", "engine_id"],
+                     subset_engine_counts={subset: {
+                         "train": sum(key[0] == subset for key in train_keys),
+                         "validation": sum(key[0] == subset for key in val_keys)} for subset in subsets})
+    return train, val, extra
+
+
+def build_manifest(root, tasks, ratio, seed):
+    root = Path(root)
+    entries = {}
+    for task in tasks:
+        folder = root / task
+        labels = np.load(folder / "y_train.npy").reshape(-1)
+        if task in {"cmapss", "cmapss-full"}:
+            train, val, extra = engine_split(folder, labels, ratio, seed)
+        else:
+            if task in CLASSIFICATION_TASKS:
+                strata = labels
+            else:
+                strata = np.digitize(labels, np.unique(np.quantile(labels, [0.25, 0.5, 0.75])))
+                if min(np.unique(strata, return_counts=True)[1]) < 2:
+                    raise ValueError("Regression strata too small; provide a suitable split manifest")
+            train, val = train_test_split(np.arange(len(labels)), test_size=ratio, random_state=seed, stratify=strata)
+            train, val = sorted(train.tolist()), sorted(val.tolist())
+            extra = {"strategy": "stratified_class_sample_holdout" if task in CLASSIFICATION_TASKS else "stratified_quantile_sample_holdout"}
+        entries[task] = {
+            "source_size": len(labels), "train_indices": train, "validation_indices": val,
+            "train_size": len(train), "validation_size": len(val),
+            "test_size": len(np.load(folder / "y_test.npy", mmap_mode="r")),
+            "source_sha256": {name: digest(folder / name) for name in NPY_FILES}, **extra,
+        }
+    limitations = []
+    if "cwru-12k-4" not in tasks or set(tasks) & {"cwru", "psm", "psm-old"}:
+        limitations.append("CWRU/PSM lack source-recording IDs and original scaler provenance; window-level holdout cannot certify absence of pre-existing leakage.")
+    if "cwru-12k-4" in tasks:
+        limitations.append("CWRU-12k-4 train/test are chronological with a guard gap; validation is a stratified window holdout within the training pool, whose scaler includes validation windows. Recording identity is shared across splits.")
+    return {"version": 1, "mode": "train_holdout", "seed": seed, "validation_ratio": ratio,
+            "data_root": str(root.resolve()), "tasks": entries,
+            "test_policy": "Original test membership; evaluate only after validation checkpoint selection.",
+            "limitations": limitations}
+
+
+def validate_manifest(manifest, expected):
+    if manifest.get("mode") != "train_holdout" or manifest.get("seed") != expected["seed"]:
+        raise ValueError("Manifest must use train_holdout with the requested split seed")
+    if manifest.get("validation_ratio") != expected["validation_ratio"]:
+        raise ValueError("Manifest validation ratio differs from requested ratio")
+    if "cmapss-full" in expected["tasks"]:
+        for key in ("version", "data_root", "test_policy", "limitations"):
+            if manifest.get(key) != expected[key]:
+                raise ValueError(f"Manifest mismatch: {key}")
+    for task, fresh in expected["tasks"].items():
+        entry = manifest.get("tasks", {}).get(task)
+        if not isinstance(entry, dict):
+            raise ValueError(f"Manifest missing task: {task}")
+        for key in ("source_size", "train_indices", "validation_indices", "train_size", "validation_size", "test_size", "source_sha256"):
+            if entry.get(key) != fresh[key]:
+                raise ValueError(f"Manifest mismatch for {task}/{key}")
+        if task in {"cwru-12k-4", "psm-old"} and entry.get("strategy") != fresh["strategy"]:
+            raise ValueError(f"Manifest mismatch for {task}/strategy")
+        if task in {"cmapss", "cmapss-full"}:
+            keys = ("train_engine_ids", "validation_engine_ids", "normalization", "raw_sha256")
+            if task == "cmapss-full":
+                keys += ("strategy", "raw_source", "subsets", "stratification", "engine_key", "subset_engine_counts")
+            for key in keys:
+                if entry.get(key) != fresh[key]:
+                    raise ValueError(f"CMAPSS manifest mismatch: {key}")
+
+
+class WindowDataset(Dataset):
+    def __init__(self, folder, task, split, indices=None, normalization=None):
+        self.x = np.load(Path(folder) / f"x_{split}.npy", mmap_mode="r")
+        self.y = np.load(Path(folder) / f"y_{split}.npy", mmap_mode="r").reshape(-1)
+        if self.x.ndim != 3 or len(self.x) != len(self.y):
+            raise ValueError(f"Expected [samples, time, channels] for {task}")
+        self.indices = np.arange(len(self.y)) if indices is None else np.asarray(indices, dtype=np.int64)
+        self.task = task
+        self.normalization = normalization
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, index):
+        source_index = int(self.indices[index])
+        x = np.array(self.x[source_index], dtype=np.float32, copy=True)
+        if self.normalization:
+            x = x * np.asarray(self.normalization["scale"], dtype=np.float32) + np.asarray(self.normalization["shift"], dtype=np.float32)
+        return {"task": self.task, "series": x, "target": float(self.y[source_index]), "index": source_index}
+
+
+def load_data(config, saved_manifest=None):
+    expected = build_manifest(config.data_root, config.tasks, config.validation_ratio,
+                              config.seed if config.split_seed is None else config.split_seed)
+    manifest_path = saved_manifest or config.split_manifest
+    if manifest_path:
+        manifest = json.loads(Path(manifest_path).read_text())
+        validate_manifest(manifest, expected)
+    else:
+        manifest = expected
+    sets = {name: {} for name in ("train", "validation", "test")}
+    classes = {}
+    for task in config.tasks:
+        folder, entry = Path(config.data_root) / task, manifest["tasks"][task]
+        normalization = entry.get("normalization")
+        for split in sets:
+            source = "test" if split == "test" else "train"
+            indices = None if split == "test" else entry[f"{split}_indices"]
+            sets[split][task] = WindowDataset(folder, task, source, indices, normalization)
+        if task in CLASSIFICATION_TASKS:
+            labels = np.unique(sets["train"][task].y)
+            if not np.equal(labels, labels.astype(int)).all():
+                raise ValueError(f"Non-integer classification labels in {task}")
+            classes[task] = [str(int(x)) for x in labels]
+    widths = {dataset.x.shape[-1] for group in sets.values() for dataset in group.values()}
+    if len(widths) != 1:
+        raise ValueError(f"Datasets must share a feature width, got {widths}")
+    return sets, manifest, classes, widths.pop()
+
+
+class TaskBatchSampler(Sampler):
+    """Local RNG, shuffled samples, no discarded tails or hidden epoch repeats.
+
+    Weighted modes define an epoch as ceil(total_samples / batch_size) full
+    batches; exhaustive visits every sample once, retaining partial batches.
+    """
+
+    def __init__(self, sizes, batch_size, seed, policy="softmax_size"):
+        self.sizes = np.asarray(sizes, dtype=np.int64)
+        if not len(sizes) or (self.sizes <= 0).any() or batch_size < 1:
+            raise ValueError("Positive dataset sizes and batch size required")
+        self.batch_size, self.seed, self.policy, self.epoch = batch_size, seed, policy, 0
+        self.offsets = np.r_[0, np.cumsum(self.sizes)[:-1]]
+        proportion = self.sizes / self.sizes.sum()
+        if policy == "softmax_size":
+            weights = np.exp(proportion)
+        elif policy in {"proportional", "exhaustive"}:
+            weights = proportion
+        elif policy == "uniform":
+            weights = np.ones(len(sizes))
+        else:
+            raise ValueError(f"Unknown task sampling: {policy}")
+        self.probabilities = weights / weights.sum()
+
+    def __len__(self):
+        if self.policy == "exhaustive":
+            return sum(math.ceil(int(n) / self.batch_size) for n in self.sizes)
+        return math.ceil(int(self.sizes.sum()) / self.batch_size)
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def __iter__(self):
+        rng = np.random.default_rng(np.random.SeedSequence([self.seed, self.epoch]))
+        orders = [rng.permutation(size) for size in self.sizes]
+        if self.policy == "exhaustive":
+            batches = [list(order[start:start + self.batch_size] + offset)
+                       for order, offset in zip(orders, self.offsets)
+                       for start in range(0, len(order), self.batch_size)]
+            for i in rng.permutation(len(batches)):
+                yield batches[i]
+            return
+        cursors = [0] * len(self.sizes)
+        for _ in range(len(self)):
+            task = int(rng.choice(len(self.sizes), p=self.probabilities))
+            batch = []
+            while len(batch) < self.batch_size:
+                take = min(self.batch_size - len(batch), int(self.sizes[task]) - cursors[task])
+                batch.extend((orders[task][cursors[task]:cursors[task] + take] + self.offsets[task]).tolist())
+                cursors[task] += take
+                if cursors[task] == self.sizes[task]:
+                    orders[task] = rng.permutation(self.sizes[task])
+                    cursors[task] = 0
+            yield batch
+
+
+class Collator:
+    def __init__(self, tokenizer, config):
+        self.tokenizer, self.config = tokenizer, config
+        self.prompts = {task: tokenizer(PROMPTS[task], padding="max_length", max_length=config.prompt_length,
+                                       truncation=True, return_tensors="pt") for task in config.tasks}
+
+    def __call__(self, rows):
+        tasks = {row["task"] for row in rows}
+        if len(tasks) != 1:
+            raise ValueError("A batch must contain exactly one task")
+        task = tasks.pop()
+        prompt = self.prompts[task]
+        targets = torch.tensor([row["target"] for row in rows], dtype=torch.float32)
+        batch = {"task": task, "series": torch.from_numpy(np.stack([row["series"] for row in rows])),
+                 "input_ids": prompt["input_ids"].repeat(len(rows), 1),
+                 "attention_mask": prompt["attention_mask"].repeat(len(rows), 1),
+                 "targets": targets, "indices": [row["index"] for row in rows]}
+        if self.config.output_mode == "hybrid" and task in RUL_SCALES:
+            return batch
+        labels = [str(int(x)) if task not in RUL_SCALES else f"{x:.4f}" for x in targets.tolist()]
+        encoded = self.tokenizer(labels, padding="max_length", max_length=self.config.target_length,
+                                 truncation=False, return_tensors="pt")["input_ids"]
+        if encoded.shape[1] > self.config.target_length:
+            raise ValueError("Target exceeds --target-length; labels must not be truncated")
+        decoder = torch.full_like(encoded, self.tokenizer.pad_token_id)
+        decoder[:, 1:] = encoded[:, :-1]
+        batch["decoder_input_ids"] = decoder
+        batch["labels"] = encoded.masked_fill(encoded == self.tokenizer.pad_token_id, -100)
+        return batch

@@ -1,0 +1,11 @@
+# Match the official model/adapter versions used by the historical experiments.
+torch==2.6.0
+transformers==4.41.2
+peft==0.10.0
+accelerate==1.13.0
+numpy==2.4.4
+scikit-learn==1.8.0
+sentencepiece==0.2.1
+safetensors==0.7.0
+tokenizers==0.19.1
+huggingface-hub==0.25.2
