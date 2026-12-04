@@ -12,7 +12,7 @@ MATRIX_SHARING = ("separate", "ffn_cross", "self_attn_cross", "attn_cross")
 LORA_RANKS = {"lora16": 16, "lora1": 1}
 METHODS = (*LORA_RANKS, "matrix_tr", "block_tr", "sublayer_tr")
 COMPUTE_MODES = ("dense", "uv", "grouped_uv", "icr_uv", "direct")
-TASKS = ("cwru", "cmapss", "psm", "xjtu-sy", "cwru-12k-4", "cmapss-full", "psm-old")
+TASKS = ("cwru", "cmapss", "psm", "xjtu-sy", "cwru-12k-4", "cmapss-full", "psm-old", "cwru-v2", "cmapss-v2")
 
 
 @dataclass

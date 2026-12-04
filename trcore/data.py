@@ -19,9 +19,9 @@ PROMPTS = {
     "xjtu-sy": "Predict the remaining useful life based on the vibration signal: ",
 }
 PROMPTS.update({"cwru-12k-4": PROMPTS["cwru"], "cmapss-full": PROMPTS["cmapss"],
-                "psm-old": PROMPTS["psm"]})
-RUL_SCALES = {"cmapss": 125.0, "cmapss-full": 125.0, "xjtu-sy": 100.0}
-CLASSIFICATION_TASKS = {"cwru", "cwru-12k-4", "psm", "psm-old"}
+                "psm-old": PROMPTS["psm"], "cwru-v2": PROMPTS["cwru"], "cmapss-v2": PROMPTS["cmapss"]})
+RUL_SCALES = {"cmapss": 125.0, "cmapss-full": 125.0, "cmapss-v2": 125.0, "xjtu-sy": 100.0}
+CLASSIFICATION_TASKS = {"cwru", "cwru-12k-4", "cwru-v2", "psm", "psm-old"}
 CMAPSS_SUBSETS = ("FD001", "FD002", "FD003", "FD004")
 NPY_FILES = ("x_train.npy", "y_train.npy", "x_test.npy", "y_test.npy")
 
@@ -35,15 +35,18 @@ def digest(path):
 
 
 def engine_split(folder, labels, ratio, seed):
-    """Preserve FD001 splits; stratify the full bundle by subset, never by window."""
+    """Preserve FD001 splits; stratify full/v2 bundles by subset, never by window."""
     folder = Path(folder)
     metadata = json.loads((folder / "summary.json").read_text())
-    full = metadata["dataset"] == "C-MAPSS FULL (FD001-FD004)"
-    if not full and metadata["dataset"] != "C-MAPSS FD001":
-        raise ValueError("Expected prepared C-MAPSS FD001 or FULL (FD001-FD004)")
-    subsets = CMAPSS_SUBSETS if full else ("FD001",)
-    if full and metadata.get("subsets") != list(subsets):
-        raise ValueError("CMAPSS full subset order must be FD001, FD002, FD003, FD004")
+    dataset_name = metadata["dataset"]
+    full = dataset_name == "C-MAPSS FULL (FD001-FD004)"
+    v2 = dataset_name.startswith("C-MAPSS V2")
+    multi_subset = full or v2
+    if not multi_subset and dataset_name != "C-MAPSS FD001":
+        raise ValueError("Expected prepared C-MAPSS FD001, FULL (FD001-FD004), or V2")
+    subsets = CMAPSS_SUBSETS if multi_subset else ("FD001",)
+    if multi_subset and metadata.get("subsets") != list(subsets):
+        raise ValueError("CMAPSS multi-subset order must be FD001, FD002, FD003, FD004")
     candidates = ([Path(metadata["raw_dir"])] if metadata.get("raw_dir") else [])
     candidates += [ROOT / "data/raw/cmapss_raw", folder.parent / "cmapss_raw"]
     raw_dir = next((path for path in candidates
@@ -53,6 +56,9 @@ def engine_split(folder, labels, ratio, seed):
     paths = {subset: raw_dir / f"train_{subset}.txt" for subset in subsets}
     raws = {subset: np.loadtxt(path, dtype=np.float32) for subset, path in paths.items()}
     window, dim = int(metadata["window_size"]), int(metadata["target_dim"])
+    rul_cap = float(metadata["rul_cap"])
+    stride = int(metadata.get("stride", 1))
+    rul125_max_keep = int(metadata["rul125_max_keep_before_stride"]) if v2 else None
     features, keys = {}, []
     for subset, raw in raws.items():
         if raw.ndim != 2 or raw.shape[1] - 2 > dim or not np.isfinite(raw).all():
@@ -61,9 +67,9 @@ def engine_split(folder, labels, ratio, seed):
         engines = np.unique(raw[:, 0]).astype(int)
         keys.extend((subset, int(engine)) for engine in engines)
     # The single-subset call is exactly the historical train_test_split call.
-    if full:
+    if multi_subset:
         train_keys, val_keys = train_test_split(keys, test_size=ratio, random_state=seed,
-                                               stratify=[key[0] for key in keys])
+                                                stratify=[key[0] for key in keys])
     else:
         train_engines, val_engines = train_test_split(
             np.asarray([key[1] for key in keys]), test_size=ratio, random_state=seed)
@@ -88,13 +94,22 @@ def engine_split(folder, labels, ratio, seed):
             trajectory = raw[mask]
             if len(trajectory) < window or not np.array_equal(trajectory[:, 1], np.arange(1, len(trajectory) + 1)):
                 raise ValueError(f"Unexpected trajectory for engine {(subset, engine)}")
-            count = len(trajectory) - window + 1
-            # Check every window, including the interior and subset boundaries.
-            expected = np.lib.stride_tricks.sliding_window_view(
+            all_windows = np.lib.stride_tricks.sliding_window_view(
                 old_features[mask], window, axis=0).transpose(0, 2, 1)
+            if v2:
+                length = len(trajectory)
+                min_end = max(window, length - int(rul_cap) - (rul125_max_keep - 1))
+                ends = np.asarray(list(range(length, min_end - 1, -stride))[::-1], dtype=np.int64)
+                win_idx = ends - window
+                expected = all_windows[win_idx]
+                expected_y = np.minimum(trajectory[-1, 1] - trajectory[ends - 1, 1], rul_cap)
+            else:
+                expected = all_windows
+                expected_y = np.minimum(trajectory[-1, 1] - trajectory[window - 1:, 1], rul_cap)
+            count = len(expected)
+            # Check every window, including the interior and subset boundaries.
             if not np.allclose(existing[offset:offset + count], expected, rtol=1e-5, atol=1e-5):
                 raise ValueError(f"CMAPSS windows do not match raw ordering: {(subset, engine)}")
-            expected_y = np.minimum(trajectory[-1, 1] - trajectory[window - 1:, 1], metadata["rul_cap"])
             if not np.array_equal(labels[offset:offset + count], expected_y):
                 raise ValueError("CMAPSS labels do not match raw engine/window ordering")
             target = train if (subset, engine) in train_set else val
@@ -104,30 +119,118 @@ def engine_split(folder, labels, ratio, seed):
         fit.append(features[subset][np.isin(raw[:, 0], ids)])
     if offset != len(labels):
         raise ValueError("CMAPSS raw trajectories do not account for every saved window")
-    if full:
+    if multi_subset:
         if metadata.get("train_engines") != len(keys):
             raise ValueError("CMAPSS training engine count differs from summary")
         for name, value in raw_hashes.items():
             if metadata.get("raw_sha256", {}).get(name) != value:
                 raise ValueError(f"CMAPSS raw source hash differs from summary: {name}")
-    fit = np.concatenate(fit, axis=0) if full else fit[0]
+    fit = np.concatenate(fit, axis=0) if multi_subset else fit[0]
     mean, std = fit.mean(axis=0), fit.std(axis=0)
     std[std < 1e-8] = 1.0
     extra = {
         "strategy": "engine_holdout",
-        "train_engine_ids": [list(key) for key in sorted(train_keys)] if full else sorted(key[1] for key in train_keys),
-        "validation_engine_ids": [list(key) for key in sorted(val_keys)] if full else sorted(key[1] for key in val_keys),
-        "raw_source": {path.name: str(path.resolve()) for path in paths.values()} if full else str(paths["FD001"].resolve()),
-        "raw_sha256": raw_hashes if full else raw_hashes["train_FD001.txt"],
+        "train_engine_ids": [list(key) for key in sorted(train_keys)] if multi_subset else sorted(key[1] for key in train_keys),
+        "validation_engine_ids": [list(key) for key in sorted(val_keys)] if multi_subset else sorted(key[1] for key in val_keys),
+        "raw_source": {path.name: str(path.resolve()) for path in paths.values()} if multi_subset else str(paths["FD001"].resolve()),
+        "raw_sha256": raw_hashes if multi_subset else raw_hashes["train_FD001.txt"],
         "normalization": {"fit": "raw cycles of training engines only", "mean": mean.tolist(),
                           "std": std.tolist(), "scale": (old_std / std).tolist(),
                           "shift": ((old_mean - mean) / std).tolist()},
     }
-    if full:
+    if multi_subset:
         extra.update(subsets=list(subsets), stratification="subset", engine_key=["subset", "engine_id"],
                      subset_engine_counts={subset: {
                          "train": sum(key[0] == subset for key in train_keys),
                          "validation": sum(key[0] == subset for key in val_keys)} for subset in subsets})
+    if v2:
+        extra.update(stride=stride, rul125_max_keep_before_stride=rul125_max_keep, scheme=metadata.get("scheme"))
+    return train, val, extra
+
+
+def cwru_v2_split(folder, labels, ratio, seed):
+    """Split cwru-v2 with zero sample overlap between train and validation.
+
+    Non-overlapping fault windows (stride==window_samples) use stratified sample holdout.
+    Dense-stride Normal recordings (N2) hold out a deterministic contiguous 20% time block
+    per recording (keeping only non-overlapping validation windows and excluding any train
+    window that overlaps the held-out block).
+    """
+    folder = Path(folder)
+    metadata = json.loads((folder / "summary.json").read_text())
+    window_samples = int(metadata["window_samples"])
+    train_files = [entry for entry in metadata["files"] if entry["split"] == "train"]
+    test_files = [entry for entry in metadata["files"] if entry["split"] == "test"]
+    if not train_files or not test_files:
+        raise ValueError("cwru-v2 summary must contain both train and test files")
+    if {int(f["load_hp"]) for f in train_files} & {int(f["load_hp"]) for f in test_files}:
+        raise ValueError("cwru-v2 train/test motor loads must be strictly disjoint")
+    covered = 0
+    fault_indices, normal_files = [], []
+    for entry in train_files:
+        lo, hi = entry["output_range"]
+        if lo != covered or hi <= lo:
+            raise ValueError(f"Invalid cwru-v2 output_range for {entry['file']}")
+        covered = hi
+        if int(entry["class_id"]) == 0 and int(entry["stride"]) < window_samples:
+            normal_files.append(entry)
+        else:
+            if int(entry["stride"]) < window_samples:
+                raise ValueError(f"Unexpected overlapping stride on fault file {entry['file']}")
+            fault_indices.extend(range(lo, hi))
+    if covered != len(labels):
+        raise ValueError("cwru-v2 summary output_range does not match y_train length")
+    fault_arr = np.asarray(fault_indices, dtype=np.int64)
+    f_train, f_val = train_test_split(fault_arr, test_size=ratio, random_state=seed,
+                                      stratify=labels[fault_arr])
+    rng = np.random.default_rng(np.random.SeedSequence([int(seed), 2026]))
+    n_train, n_val, dropped = [], [], 0
+    normal_blocks = []
+    for entry in normal_files:
+        lo, hi = entry["output_range"]
+        stride = int(entry["stride"])
+        aligned = int(entry["aligned_samples"])
+        n_blocks = aligned // window_samples
+        n_val_blocks = max(1, int(round(n_blocks * ratio)))
+        if n_val_blocks >= n_blocks:
+            raise ValueError(f"Insufficient non-overlapping blocks in {entry['file']}")
+        b0 = int(rng.integers(0, n_blocks - n_val_blocks + 1))
+        val_start = b0 * window_samples
+        val_end = (b0 + n_val_blocks) * window_samples
+        f_tr_cnt, f_va_cnt, f_drop_cnt = 0, 0, 0
+        for local_i, global_i in enumerate(range(lo, hi)):
+            ws = local_i * stride
+            we = ws + window_samples
+            if ws >= val_start and we <= val_end:
+                if (ws - val_start) % window_samples == 0:
+                    n_val.append(global_i)
+                    f_va_cnt += 1
+                else:
+                    dropped += 1
+                    f_drop_cnt += 1
+            elif we <= val_start or ws >= val_end:
+                n_train.append(global_i)
+                f_tr_cnt += 1
+            else:
+                dropped += 1
+                f_drop_cnt += 1
+        normal_blocks.append({
+            "file": entry["file"],
+            "val_sample_range": [val_start, val_end],
+            "train_windows": f_tr_cnt,
+            "validation_windows": f_va_cnt,
+            "dropped_overlap_windows": f_drop_cnt,
+        })
+    train = sorted(f_train.tolist() + n_train)
+    val = sorted(f_val.tolist() + n_val)
+    extra = {
+        "strategy": "fault_stratified_nonoverlap_plus_normal_contiguous_block_holdout",
+        "train_loads_hp": sorted({int(f["load_hp"]) for f in train_files}),
+        "test_loads_hp": sorted({int(f["load_hp"]) for f in test_files}),
+        "dropped_overlap_windows": dropped,
+        "train_val_sample_overlap": 0,
+        "normal_val_blocks": normal_blocks,
+    }
     return train, val, extra
 
 
@@ -137,8 +240,10 @@ def build_manifest(root, tasks, ratio, seed):
     for task in tasks:
         folder = root / task
         labels = np.load(folder / "y_train.npy").reshape(-1)
-        if task in {"cmapss", "cmapss-full"}:
+        if task in {"cmapss", "cmapss-full", "cmapss-v2"}:
             train, val, extra = engine_split(folder, labels, ratio, seed)
+        elif task == "cwru-v2":
+            train, val, extra = cwru_v2_split(folder, labels, ratio, seed)
         else:
             if task in CLASSIFICATION_TASKS:
                 strata = labels
@@ -156,10 +261,12 @@ def build_manifest(root, tasks, ratio, seed):
             "source_sha256": {name: digest(folder / name) for name in NPY_FILES}, **extra,
         }
     limitations = []
-    if "cwru-12k-4" not in tasks or set(tasks) & {"cwru", "psm", "psm-old"}:
+    if (set(tasks) & {"cwru", "psm", "psm-old"}) or (not set(tasks) & {"cwru-12k-4", "cwru-v2"}):
         limitations.append("CWRU/PSM lack source-recording IDs and original scaler provenance; window-level holdout cannot certify absence of pre-existing leakage.")
     if "cwru-12k-4" in tasks:
         limitations.append("CWRU-12k-4 train/test are chronological with a guard gap; validation is a stratified window holdout within the training pool, whose scaler includes validation windows. Recording identity is shared across splits.")
+    if "cwru-v2" in tasks:
+        limitations.append("CWRU-v2 train/test are cross-load whole-recording disjoint (0/1/2 HP vs 3 HP); validation holds out non-overlapping windows (contiguous 20% blocks on oversampled Normal recordings with zero sample overlap), while the saved scaler was fit on the full 0/1/2 HP training pool.")
     return {"version": 1, "mode": "train_holdout", "seed": seed, "validation_ratio": ratio,
             "data_root": str(root.resolve()), "tasks": entries,
             "test_policy": "Original test membership; evaluate only after validation checkpoint selection.",
@@ -171,7 +278,7 @@ def validate_manifest(manifest, expected):
         raise ValueError("Manifest must use train_holdout with the requested split seed")
     if manifest.get("validation_ratio") != expected["validation_ratio"]:
         raise ValueError("Manifest validation ratio differs from requested ratio")
-    if "cmapss-full" in expected["tasks"]:
+    if set(expected["tasks"]) & {"cmapss-full", "cmapss-v2"}:
         for key in ("version", "data_root", "test_policy", "limitations"):
             if manifest.get(key) != expected[key]:
                 raise ValueError(f"Manifest mismatch: {key}")
@@ -182,12 +289,18 @@ def validate_manifest(manifest, expected):
         for key in ("source_size", "train_indices", "validation_indices", "train_size", "validation_size", "test_size", "source_sha256"):
             if entry.get(key) != fresh[key]:
                 raise ValueError(f"Manifest mismatch for {task}/{key}")
-        if task in {"cwru-12k-4", "psm-old"} and entry.get("strategy") != fresh["strategy"]:
+        if task in {"cwru-12k-4", "cwru-v2", "psm-old"} and entry.get("strategy") != fresh["strategy"]:
             raise ValueError(f"Manifest mismatch for {task}/strategy")
-        if task in {"cmapss", "cmapss-full"}:
+        if task == "cwru-v2":
+            for key in ("train_loads_hp", "test_loads_hp", "dropped_overlap_windows", "train_val_sample_overlap", "normal_val_blocks"):
+                if entry.get(key) != fresh[key]:
+                    raise ValueError(f"CWRU-v2 manifest mismatch: {key}")
+        if task in {"cmapss", "cmapss-full", "cmapss-v2"}:
             keys = ("train_engine_ids", "validation_engine_ids", "normalization", "raw_sha256")
-            if task == "cmapss-full":
+            if task in {"cmapss-full", "cmapss-v2"}:
                 keys += ("strategy", "raw_source", "subsets", "stratification", "engine_key", "subset_engine_counts")
+            if task == "cmapss-v2":
+                keys += ("stride", "rul125_max_keep_before_stride", "scheme")
             for key in keys:
                 if entry.get(key) != fresh[key]:
                     raise ValueError(f"CMAPSS manifest mismatch: {key}")

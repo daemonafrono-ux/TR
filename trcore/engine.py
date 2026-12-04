@@ -60,12 +60,23 @@ def select_device(config):
         raise RuntimeError("CUDA unavailable; select the GPU explicitly or use --device cpu")
     if torch.cuda.device_count() != 1:
         raise RuntimeError("Expose exactly one GPU with --gpu N or CUDA_VISIBLE_DEVICES=N")
-    return torch.device("cuda:0")
+    device = torch.device("cuda:0")
+    mem_frac = os.environ.get("TR_CUDA_MEMORY_FRACTION")
+    if mem_frac:
+        frac = float(mem_frac)
+        if not 0.0 < frac <= 1.0:
+            raise ValueError(f"TR_CUDA_MEMORY_FRACTION must be in (0, 1], got {mem_frac!r}")
+        torch.cuda.set_per_process_memory_fraction(frac, device)
+    return device
 
 
 def device_info(device):
     info = {"device": str(device), "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
             "precision": "float32", "tf32": False, "pid": os.getpid()}
+    if os.environ.get("TR_CUDA_MEMORY_FRACTION"):
+        info["TR_CUDA_MEMORY_FRACTION"] = float(os.environ["TR_CUDA_MEMORY_FRACTION"])
+    if os.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
+        info["PYTORCH_CUDA_ALLOC_CONF"] = os.environ["PYTORCH_CUDA_ALLOC_CONF"]
     if device.type == "cuda":
         prop = torch.cuda.get_device_properties(device)
         info.update(name=prop.name, total_memory_gib=prop.total_memory / 1024**3)
