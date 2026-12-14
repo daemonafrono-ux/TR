@@ -184,3 +184,94 @@ Checkpoint **仅保存可训练权重**及 epoch/step/验证指标（不含优�
 5. `shared_private_uv`（批次 005 方法 A：`matrix_tr`, `ffn_cross`, `uv`, `tr_rank=4`, `--layer-routing shared_private`）
 
 脚本支持 `prepare / run / status / summarize`，立即上卡不等待空闲、单方法容错不中断整卡队列，输出位于 `save/006_FullCMAPSS_5methods_4seeds`。
+
+## 010 组 · A 与 C 的配对实验
+
+010 组从 009 中选取 `shared_private_grouped_uv`、`lora1`、`lora16` 三种适配方法，每种都用 7、42、3407、2025 四个种子分别跑 A 和 C，共 24 次训练、12 对结果。所有任务使用冻结的 T5 原生 `lm_head`。CWRU 与 PSM 沿用 009 的生成和评测流程。两种输出模式只改变 C-MAPSS 路径，保留既有 `hybrid` 和 `text` 供历史实验复现。
+
+| 输出 | 训练 | 推理 |
+|---|---|---|
+| A · `--output-mode numeric_expectation` | 只输入一个 Decoder 起始符，在 0、5、…、125 的 26 个独立数字 Token 上计算硬标签交叉熵 | 用这 26 个 logits 的 softmax 概率对数值求期望 |
+| C · `--output-mode integer_text` | C-MAPSS 使用整数字符串，保留原生序列交叉熵和目标长度 6 | 用最大长度 10 的贪心生成，解析有限数值，无法解析时按 0 计分并报告无效率 |
+
+A 按数值查找词表 ID，按顺序记录在 `group_config.json` 中。每份 009 训练划分恰好覆盖所有 26 档。只有交叉熵的标签使用最近档，RMSE 和 MAE 始终使用原始测试标签，连续预测也不取整。C 的整数约束用于训练标签，推理沿用自由生成。两者的 loss 含义不同，比较时以相同适配方法和种子的测试指标为准。
+
+使用 009 的原始数据和 4 份划分。每轮以三个误差（CWRU 和 PSM 的 1 − F1、C-MAPSS 的 RMSE 除以训练集 RUL 标准差）的均值选模。保留 20 个最优检查点，不早停，100 轮结束后用验证集得分最好的检查点评测测试集。准备时将 24 条命令逐条与 009 中对应的 12 份已运行配置核对，仅允许输出模式、实验名、保存和清单路径、GPU 不同。
+
+```bash
+# 在 TR 根目录，prepare 只用于新建批次，已有目录会被保护
+.venv/bin/python run_batch010_v2_outputs.py prepare
+BATCH="$PWD/save/010_DataV2_NoES100_EqualRel_AC_4seeds"
+.venv/bin/python "$BATCH/runtime/run_batch010_v2_outputs.py" run --batch "$BATCH"
+# 查询已有批次
+.venv/bin/python run_batch010_v2_outputs.py status
+.venv/bin/python run_batch010_v2_outputs.py summarize
+```
+
+调度器每 30 秒检查，连续 3 次无计算进程、显存占用 ≤ 1024 MiB、空闲显存 ≥ 90000 MiB、利用率 ≤ 5% 即可分配种子。每张卡固定一个种子，最多同时使用 4 张卡。每张卡并行最多 3 次训练，启动间隔至少 25 秒，启动前检查空闲显存 ≥ 26000 MiB。如调度器中断，可在原运行命令末尾加 `--resume`，会跳过已完成项、接管仍在运行的子进程，失败项从头训练。
+
+`scheduler.json` 记录最近一次 GPU 观察，`seed*/queue_status.json` 记录进程及队列。每次训练结束后自动刷新 `comparison.md`、`paired.csv`、`comparison.csv`、`per_seed.csv` 及 `summary.json`。配对差值方向为 A − C，按每种适配方法统计已完成配对的均值和样本标准差。
+
+### 010 补充实验 · 固定 A 输出比较适配器
+
+沿用 010 的 A 输出和 4 个种子，复用已有的 TR rank 4、LoRA1、LoRA16。新增 `shared_private_grouped_uv` 的 rank 2 和 rank 1，各 4 次训练。补充队列位于原目录下的 `A_TR_ranks/`，共 8 个任务。原 24 个任务照常运行，A 的适配器对比只统计 5 × 4 = 20 个任务。原 A/C 配对报告独立保留。
+
+每个种子沿用原 GPU UUID。原队列中该种子的任务全部派发后，补充调度器按 rank 2、rank 1 的顺序补位。新旧队列合计每卡并发上限为 3，遇到原任务等待重试、其他进程占用或显存不足时暂停派发。补充实验使用原始划分文件和训练代码，逐条对照已启动的 rank 4 配置，仅改变 rank、实验名和保存位置。
+
+```bash
+# 在项目根目录查询补充队列和 A 的合并报告
+.venv/bin/python run_batch010_tr_ranks.py status
+.venv/bin/python run_batch010_tr_ranks.py summarize
+
+# 仅在首次追加时准备，要求 010 四个种子的原 TR 已分配 GPU 且保存了配置
+BATCH="$PWD/save/010_DataV2_NoES100_EqualRel_AC_4seeds/A_TR_ranks"
+.venv/bin/python run_batch010_tr_ranks.py prepare
+.venv/bin/python "$BATCH/runtime/run_batch010_tr_ranks.py" run --batch "$BATCH" --resume
+```
+
+`A_TR_ranks/comparison.md` 自动汇总各方法的已完成种子、测试指标及相对 LoRA1 的同种子配对差值。`summary.json` 中 `expected_runs` 为 A 对比总数 20，`supplement_expected_runs` 为新增任务数 8。
+
+## 011 组 · 三个 v2 数据集，固定 A 输出比较适配器
+
+011 沿用 010 的 A 模式和四个种子，只替换 PSM 数据。使用冻结 T5 原生输出头，C-MAPSS 沿用 26 个数字 token 的概率期望，CWRU 与 PSM 仍按生成分类。每个种子运行 TR rank 4（`shared_private_grouped_uv`）、LoRA1、LoRA16。每次训练 100 轮，无早停，保留 20 个检查点，按三个验证任务的 `equal_relative` 得分选模。三任务仍按 `softmax_size` 采样，每轮步数随训练样本量调整。
+
+PSM-v2 仅用原始 `test.csv` 及 `test_label.csv`，按时间先切分再滑窗。三个区间均采用左闭右开行号，窗口长度 100，步长 10，起点为区间首行，目标为窗口末分钟的标签。仅用前 52,704 行拟合 25 通道标准化参数，右补三个零通道。训练文件先存训练窗口再存验证窗口，清单按固定边界取样，四个种子共用同一划分。测试指标为每 10 分钟采样的正类 F1，不做异常段回填。这是自定义监督协议，历史实验已使用过该带标签序列。
+
+| 集合 | 原始行号 | 窗口数 | 正例 |
+|---|---|---:|---:|
+| 训练 | [0, 52704) | 5261 | 1220 |
+| 验证 | [52704, 70272) | 1747 | 686 |
+| 测试 | [70272, 87841) | 1747 | 532 |
+
+GPU 3、4、5、6 依次绑定种子 42、3407、7、2025。GPU 6 等 010 两个补充任务都结束才派发。每卡最多并行 3 个训练，启动间隔至少 25 秒，每次派发检查空闲显存至少 26,000 MiB。运行目录中保存训练代码、命令、数据划分和与 010 实际配置的校验结果。
+
+```bash
+# 首次创建时执行，已有的 010 数据和结果均保留
+.venv/bin/python scripts/data-v2/prepare_psm_v2.py
+.venv/bin/python run_batch011_v2_adapters.py prepare
+BATCH="$PWD/save/011_AllV2_NoES100_EqualRel_A_4seeds"
+.venv/bin/python "$BATCH/runtime/run_batch011_v2_adapters.py" run --batch "$BATCH" --resume
+
+# 查询已有实验
+.venv/bin/python run_batch011_v2_adapters.py status
+.venv/bin/python run_batch011_v2_adapters.py summarize
+```
+
+### 011 追加对照 · Sparse Routing TR
+
+四个种子各追加一次 `A__sparse_routing_grouped_uv`。使用共享 TR rank 4，每个任务分别在编码器和解码器的 12 层中选择 8 层。同一个块内的投影使用同一选择，所有原始 T5 层照常执行。训练和评估均跳过未选位置的适配器，只为选中位置构造 U。每次完整前向启用 128 个投影位置（共 192 个），并保留 `ffn_cross` 的跨栈共享。
+
+路由由每个任务的两行分数决定，共 72 个可训练参数，总可训练参数为 443,208。此版本不使用 Shared-Private 的任务私有层核。用独立随机数生成器初始化微小分数，训练时通过直通估计器为选中层传递梯度，替代梯度取自每个栈所有 12 个分数的 `8 × softmax`。前向的选中层系数始终为 1。最优检查点的层选择和原始分数写入各次训练的 `routing_weights.json`，层号从 1 开始。
+
+原 12 个任务和快照保留。追加队列复用各自种子的原划分、GPU 和训练设置，每卡合计最多 3 个训练任务。原任务和重试优先，有空位后单卡独立启动。合并报告在 `A_TR_sparse/comparison.md`，包含四种方法的 16 次训练和相对 LoRA1、Shared-Private TR 的同种子配对差值。项目目录下原 011 的 `status` 和 `summarize` 命令会自动包含已建立的追加队列。
+
+```bash
+# 首次追加时执行，已有队列只需查询状态
+.venv/bin/python run_batch011_sparse.py prepare
+EXTRA="$PWD/save/011_AllV2_NoES100_EqualRel_A_4seeds/A_TR_sparse"
+.venv/bin/python -B "$EXTRA/runtime/run_batch011_sparse.py" run --batch "$EXTRA" --resume
+
+# 检查追加任务
+.venv/bin/python run_batch011_sparse.py verify
+.venv/bin/python run_batch011_sparse.py status
+```

@@ -12,14 +12,15 @@ from torch import nn
 from torch.nn import functional as F
 
 from .config import LORA_RANKS
-from .layer_routing import build_layer_router
+from .layer_routing import SparseBlockRouter, build_layer_router
 
 
 class TRGroup(nn.Module):
     def __init__(self, layers, inputs, outputs, rank, tasks=(), *, layer_routing="none",
-                 routing_bank_size=0, routing_temperature=1.0):
+                 routing_bank_size=0, routing_temperature=1.0, routing_context_dim=16):
         super().__init__()
         self.layers, self.inputs, self.outputs, self.rank = layers, inputs, outputs, rank
+        self.is_dynamic = layer_routing == "dynamic_core_bank"
         std = (2.0 / inputs) ** (1.0 / 3.0) / math.sqrt(rank)
         self.g_layer = nn.Parameter(torch.randn(rank, layers, rank) * std)
         self.g_in = nn.Parameter(torch.randn(rank, inputs, rank) * std)
@@ -27,7 +28,8 @@ class TRGroup(nn.Module):
         nn.init.zeros_(self.g_out)
         self.task_layers = None
         self.layer_router, keep_base_core = build_layer_router(
-            layer_routing, self.g_layer, layers, rank, tasks, routing_bank_size, routing_temperature)
+            layer_routing, self.g_layer, layers, rank, tasks, routing_bank_size,
+            routing_temperature, routing_context_dim)
         if not keep_base_core:
             self.register_parameter("g_layer", None)
         if tasks and layer_routing == "none":
@@ -36,8 +38,10 @@ class TRGroup(nn.Module):
                 task: nn.Parameter(self.g_layer.detach().clone()) for task in tasks})
             self.register_parameter("g_layer", None)
 
-    def layer_core(self, task=None):
+    def layer_core(self, task=None, context=None):
         if self.layer_router is not None:
+            if self.is_dynamic:
+                return self.layer_router.layer_core(self.g_layer, task, context)
             return self.layer_router.layer_core(self.g_layer, task)
         if self.task_layers is None:
             return self.g_layer
@@ -45,17 +49,25 @@ class TRGroup(nn.Module):
             raise ValueError(f"Task-specific TR needs a configured task, got {task!r}")
         return self.task_layers[task]
 
-    def layer_slice(self, index, task=None):
+    def layer_slice(self, index, task=None, context=None):
         if self.layer_router is not None:
+            if self.is_dynamic:
+                return self.layer_router.layer_slice(self.g_layer, index, task, context)
             return self.layer_router.layer_slice(self.g_layer, index, task)
         return self.layer_core(task)[:, index, :]
 
-    def weight(self, index, task=None):
-        return torch.einsum("ab,bic,coa->io", self.layer_slice(index, task), self.g_in, self.g_out)
+    def weight(self, index, task=None, context=None):
+        core = self.layer_slice(index, task, context)
+        if core.ndim == 3:
+            return torch.einsum("nab,bic,coa->nio", core, self.g_in, self.g_out)
+        return torch.einsum("ab,bic,coa->io", core, self.g_in, self.g_out)
 
     def factors(self, index, task=None):
         u = torch.einsum("ab,bic->iac", self.layer_slice(index, task), self.g_in)
         return u.reshape(self.inputs, self.rank**2), self.output_factor()
+
+    def input_factor(self):
+        return self.g_in.permute(1, 0, 2).reshape(self.inputs, self.rank**2)
 
     def output_factor(self):
         return self.g_out.permute(2, 0, 1).reshape(self.rank**2, self.outputs)
@@ -73,23 +85,43 @@ class Execution:
         self.cross_kv_dropout = cross_kv_dropout
         self.active = False
         self.task = None
+        self.context = None
+        self.record_routing_stats = False
+        self._scope_record_stats = False
+        self.aux_losses = []
         self.cache = {}
         self.builds = {}
+        self.block_router = None
+        self.routes = None
 
     @contextmanager
-    def scope(self, task=None):
+    def scope(self, task=None, context=None, *, record_stats=None):
         if self.active:
             raise RuntimeError("Concurrent/reentrant forwards are unsupported")
         self.active = True
         self.task = task
+        self.context = context
+        self._scope_record_stats = self.record_routing_stats if record_stats is None else bool(record_stats)
+        self.aux_losses = []
         self.cache.clear()
         self.builds.clear()
         try:
+            if self.block_router is not None:
+                self.routes = self.block_router(task)
             yield
         finally:
+            self.routes = None
             self.cache.clear()
+            self.aux_losses = []
             self.active = False
             self.task = None
+            self.context = None
+            self._scope_record_stats = False
+
+    def aux_loss(self):
+        if not self.aux_losses:
+            return None
+        return torch.stack(self.aux_losses).mean()
 
     def cached(self, key, build):
         if not self.active:
@@ -111,9 +143,55 @@ class Execution:
         # Retain x so a temporary tensor's id cannot be recycled inside a scope.
         return self.cached(key, lambda: (x, F.dropout(x, p, training)))[1]
 
+    def _dynamic_slice(self, adapter, batch_size):
+        group, index = adapter.group, adapter.index
+
+        def build_dynamic():
+            core, bal_loss = group.layer_router.layer_core_and_balance(
+                group.g_layer, self.task, self.context, record_stats=self._scope_record_stats)
+            if torch.is_grad_enabled():
+                self.aux_losses.append(bal_loss)
+            return core
+
+        core = self.cached(("dynamic_core", adapter.group_name), build_dynamic)
+        layer_slice = core[:, :, index, :]  # [B, R, R]
+        if batch_size != layer_slice.shape[0]:
+            if batch_size % layer_slice.shape[0] != 0:
+                raise ValueError(f"Dynamic routing batch mismatch: input={batch_size}, context={layer_slice.shape[0]}")
+            layer_slice = layer_slice.repeat_interleave(batch_size // layer_slice.shape[0], dim=0)
+        return layer_slice
+
     def delta(self, adapter, x):
         group, index = adapter.group, adapter.index
         mode = self.compute
+        if getattr(group, "is_dynamic", False):
+            layer_slice = self._dynamic_slice(adapter, x.shape[0])
+            if mode == "dense":
+                dropped = self.drop(x, adapter.p, adapter.training, adapter.cross_tag)
+                weight = torch.einsum("nab,bic,coa->nio", layer_slice, group.g_in, group.g_out)
+                return torch.einsum("n...i,nio->n...o", dropped, weight)
+            if mode == "icr_uv" and adapter.cross_tag is not None:
+                if adapter.p > 0 and self.cross_kv_dropout != "shared":
+                    raise ValueError("ICR needs shared cross-K/V dropout")
+                key = ("input_contraction", adapter.group_name) + self.input_key(
+                    adapter.cross_tag, x, adapter.p, adapter.training)
+
+                def contract():
+                    dropped = self.drop(x, adapter.p, adapter.training, adapter.cross_tag)
+                    b = self.cached(("g_in_mat", adapter.group_name), group.input_factor)
+                    return x, (dropped @ b).reshape(*x.shape[:-1], group.rank, group.rank)
+
+                z = self.cached(key, contract)[1]
+            elif mode in {"direct", "uv", "grouped_uv", "icr_uv"}:
+                dropped = self.drop(x, adapter.p, adapter.training, adapter.cross_tag)
+                b = self.cached(("g_in_mat", adapter.group_name), group.input_factor)
+                z = (dropped @ b).reshape(*x.shape[:-1], group.rank, group.rank)
+            else:
+                raise ValueError(f"Unknown compute mode {mode}")
+            h = torch.einsum("n...rc,nar->n...ac", z, layer_slice)
+            v = self.cached(("v", adapter.group_name), group.output_factor)
+            return h.reshape(*x.shape[:-1], group.rank**2) @ v
+
         if mode == "icr_uv" and adapter.cross_tag is not None:
             if adapter.p > 0 and self.cross_kv_dropout != "shared":
                 raise ValueError("ICR needs shared cross-K/V dropout")
@@ -138,11 +216,19 @@ class Execution:
             h = torch.einsum("ab,...bc->...ac", group.layer_slice(index, self.task), z)
             return torch.einsum("...ac,coa->...o", h, group.g_out)
         if mode in {"grouped_uv", "icr_uv"}:
-            def factors():
-                return torch.einsum("alb,bic->liac", group.layer_core(self.task), group.g_in).reshape(
-                    group.layers, group.inputs, group.rank**2)
+            route = self.routes[group.stack_layout] if self.routes is not None else None
 
-            u = self.cached(("grouped_u", adapter.group_name), factors)[index]
+            def factors():
+                core = group.layer_core(self.task)
+                if route is not None:
+                    core = core.index_select(1, route.indices)
+                    if route.gates is not None:
+                        core = core * route.gates[None, :, None]
+                return torch.einsum("alb,bic->liac", core, group.g_in).reshape(
+                    core.shape[1], group.inputs, group.rank**2)
+
+            row = route.slots[index] if route is not None else index
+            u = self.cached(("grouped_u", adapter.group_name), factors)[row]
             v = self.cached(("v", adapter.group_name), group.output_factor)
         elif mode == "uv":
             u, v = group.factors(index, self.task)
@@ -176,7 +262,11 @@ class TRLinear(nn.Module):
         return self.base.weight
 
     def forward(self, x):
-        return self.base(x) + self.adapter(x)
+        base = self.base(x)
+        routes = self.adapter.execution.routes
+        if routes is not None and self.adapter.index not in routes[self.adapter.group.stack_layout].slots:
+            return base
+        return base + self.adapter(x)
 
 
 class TRBlock(nn.Module):
@@ -301,11 +391,19 @@ def install_adapters(backbone, config, execution):
                 order = (0 if stack_name == "encoder" else 1, layer)
                 members.setdefault(key, []).append((order, blocks, layer, f"{stack_name}.block.{layer}", backbone.config.d_model, backbone.config.d_model, None))
     groups = nn.ModuleDict()
+    sparse = config.layer_routing == "sparse_routing"
+    if sparse:
+        depth = len(backbone.encoder.block)
+        if depth != len(backbone.decoder.block):
+            raise ValueError("sparse_routing expects equal encoder and decoder depth")
     report = {"method": config.method, "compute": config.compute, "rank": config.tr_rank,
               "scaling": config.tr_scale, "cross_kv_dropout": config.cross_kv_dropout,
               "layer_core_tasks": list(config.tasks) if config.task_layer_cores else [],
               "layer_routing": config.layer_routing, "routing_bank_size": config.routing_bank_size,
               "routing_temperature": config.routing_temperature,
+              "routing_context_dim": config.routing_context_dim,
+              "routing_balance_weight": config.routing_balance_weight,
+              "routing_use_fft": config.routing_use_fft,
               "groups": [], "site_count": sum(map(len, members.values()))}
     for key, entries in members.items():
         entries.sort(key=lambda entry: entry[0])
@@ -313,10 +411,16 @@ def install_adapters(backbone, config, execution):
         if len(shapes) != 1:
             raise ValueError(f"Cannot share differently shaped matrices: {key}: {shapes}")
         inputs, outputs = shapes.pop()
+        group_routing = "none" if sparse else config.layer_routing
         group = TRGroup(len(entries), inputs, outputs, config.tr_rank,
-                        config.tasks if config.task_layer_cores or config.layer_routing != "none" else (),
-                        layer_routing=config.layer_routing, routing_bank_size=config.routing_bank_size,
-                        routing_temperature=config.routing_temperature)
+                        config.tasks if config.task_layer_cores or group_routing != "none" else (),
+                        layer_routing=group_routing, routing_bank_size=config.routing_bank_size,
+                        routing_temperature=config.routing_temperature,
+                        routing_context_dim=config.routing_context_dim)
+        if sparse:
+            # Entries sort by encoder self, decoder self, decoder cross and then depth.
+            # Decoder self and cross must use exactly the same block decisions.
+            group.stack_layout = tuple(int(entries[i][0][0] != 0) for i in range(0, len(entries), depth))
         groups[key] = group
         report["groups"].append({"name": key, "layers": len(entries), "in_features": inputs,
                                   "out_features": outputs, "parameters": sum(p.numel() for p in group.parameters()),
@@ -330,4 +434,12 @@ def install_adapters(backbone, config, execution):
             else:
                 parent[attr] = TRBlock(parent[attr], adapter)
     backbone.tr_groups = groups
+    if sparse:
+        layouts = sorted({group.stack_layout for group in groups.values()})
+        router = SparseBlockRouter(config.tasks, depth, config.seed, config.routing_temperature, layouts)
+        backbone.tr_block_router = execution.block_router = router
+        report["block_router"] = {
+            "top_k_per_stack": router.top_k, "depth": depth, "estimator": "straight_through_k_softmax",
+            "parameters": sum(p.numel() for p in router.parameters()),
+            "active_sites": report["site_count"] // depth * router.top_k}
     return backbone, report

@@ -17,7 +17,9 @@ import shutil
 from statistics import mean, stdev
 import subprocess
 import sys
+import threading
 from threading import Lock
+import time
 
 from trcore.config import parse_config
 from trcore.data import digest
@@ -64,7 +66,7 @@ def read(path):
 
 def write(path, value):
     path = Path(path)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     temporary.replace(path)
 
@@ -98,14 +100,18 @@ def method_flags(batch, seed, gpu_selector, method):
     ]
 
 
-def prepare(batch=BATCH, gpus=(0,), python_exe=None):
+def prepare(batch=BATCH, gpus=(0,), python_exe=None, max_parallel_per_gpu=1, stagger_seconds=25):
     from trcore.data import load_data
     from trcore.model import dependency_info
 
     batch = Path(batch).absolute()
     if batch.exists():
         raise FileExistsError(f"Refusing to replace existing batch: {batch}")
-    python_exe = str(Path(python_exe or sys.executable).resolve())
+    if max_parallel_per_gpu < 1:
+        raise ValueError("max_parallel_per_gpu must be >= 1")
+    if stagger_seconds < 0:
+        raise ValueError("stagger_seconds must be >= 0")
+    python_exe = str(Path(python_exe or sys.executable).absolute())
     if not gpus or any(g < 0 for g in gpus):
         raise ValueError("Provide at least one nonnegative GPU index")
     unique_gpus = list(dict.fromkeys(gpus))
@@ -127,10 +133,14 @@ def prepare(batch=BATCH, gpus=(0,), python_exe=None):
         "tasks": list(TASKS),
         "library_versions": dependency_info(),
         "gpus": {str(g): gpu_meta[g] for g in unique_gpus},
-        "concurrency_per_gpu": 1,
-        "concurrency_rationale": "Peak FP32 allocation is ~18.9-19.1 GiB per job; on a 24 GiB GPU, concurrency=1 avoids OOM and timing contention.",
+        "concurrency_per_gpu": int(max_parallel_per_gpu),
+        "launch_stagger_seconds": int(stagger_seconds),
+        "concurrency_rationale": (
+            f"Up to {max_parallel_per_gpu} concurrent job(s) per GPU (~20.4 GiB/job FP32) with "
+            f"{stagger_seconds}s startup stagger to avoid simultaneous profiling spikes."
+        ),
         "child_env": ({"TR_CUDA_MEMORY_FRACTION": "0.92", "PYTORCH_CUDA_ALLOC_CONF": "garbage_collection_threshold:0.8"}
-                      if os.name == "nt" else {}),
+                      if os.name == "nt" else {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}),
         "gpu_sample_seconds": 30,
         "failure_policy": "Record each failed method and immediately continue the lane.",
         "seeds": {},
@@ -141,7 +151,7 @@ def prepare(batch=BATCH, gpus=(0,), python_exe=None):
         order = SEED_ORDERS[seed]
         commands = {}
         for method in order:
-            flags = method_flags(batch, seed, str(gpu), method)
+            flags = method_flags(batch, seed, gpu_meta[gpu]["uuid"], method)
             config, _ = parse_config(flags)
             if method == order[0]:
                 config.split_manifest = None
@@ -242,14 +252,25 @@ def aggregate(rows):
 def summarize(plan, batch=BATCH):
     with SUMMARY_LOCK:
         rows, failed = [], []
-        for seed in plan["seeds"]:
-            state = read(batch / f"seed{seed}/queue_status.json")
-            for job in state["completed"]:
-                rows.append(result_row(
-                    Path(job["run_dir"]), seed, job["method"], state["gpu"],
-                    gpu_query_errors=job.get("gpu_query_errors", 0)))
-            failed.extend({"seed": int(seed), "gpu": state["gpu"], **job} for job in state.get("failed", []))
         expected = sum(len(lane["order"]) for lane in plan["seeds"].values())
+        for supp_plan_name in ("supplement_group_config.json", "supplement2_group_config.json", "supplement3_group_config.json"):
+            supp_plan_path = Path(batch) / supp_plan_name
+            if supp_plan_path.is_file():
+                supp_plan = read(supp_plan_path)
+                expected += sum(len(lane["order"]) for lane in supp_plan["seeds"].values())
+        for seed in plan["seeds"]:
+            folder = Path(batch) / f"seed{seed}"
+            for status_name in ("queue_status.json", "supplement_queue_status.json", "supplement2_queue_status.json", "supplement3_queue_status.json"):
+                sp = folder / status_name
+                if not sp.is_file():
+                    continue
+                state = read(sp)
+                for job in state.get("completed", []):
+                    rows.append(result_row(
+                        Path(job["run_dir"]), seed, job["method"], job.get("gpu", state["gpu"]),
+                        gpu_query_errors=job.get("gpu_query_errors", 0)))
+                failed.extend({"seed": int(seed), "gpu": job.get("gpu", state["gpu"]), **job} for job in state.get("failed", []))
+        method_order = list(dict.fromkeys([*METHODS, *(row["method"] for row in rows)]))
         summary = {
             "complete": len(rows) == expected,
             "finished": len(rows) + len(failed) == expected,
@@ -259,12 +280,12 @@ def summarize(plan, batch=BATCH):
             "runs": rows,
             "failed": failed,
             "aggregate": {
-                method: aggregate(values) for method in METHODS
+                method: aggregate(values) for method in method_order
                 if (values := [row for row in rows if row["method"] == method])
             },
         }
-        write_csv(batch / "per_seed.csv", rows)
-        write(batch / "summary.json", summary)
+        write_csv(Path(batch) / "per_seed.csv", rows)
+        write(Path(batch) / "summary.json", summary)
         return summary
 
 
@@ -278,7 +299,7 @@ def reap_child(process):
     return process.wait(timeout=10)
 
 
-def run_seed_lane(batch, seed, plan, resume=False):
+def run_seed_lane(batch, seed, plan, resume=False, max_parallel_per_gpu=None):
     lane = plan["seeds"][str(seed)]
     folder = batch / f"seed{seed}"
     path = folder / "queue_status.json"
@@ -288,83 +309,128 @@ def run_seed_lane(batch, seed, plan, resume=False):
     state.setdefault("completed", [])
     state.setdefault("failed", [])
     done_methods = {j["method"] for j in state["completed"]}
+    concurrency = int(max_parallel_per_gpu or plan.get("concurrency_per_gpu", 1))
+    stagger = int(plan.get("launch_stagger_seconds", 25)) if concurrency > 1 else 0
+    state_lock = Lock()
+    log_lock = Lock()
+    launch_lock = Lock()
+    last_launch = [None]
+    active_jobs = {}
 
-    def update(status, **values):
-        state.update(status=status, updated=now(), **values)
+    def sync_state(status_override=None, obs=None):
+        status = status_override or (
+            ("running_parallel" if concurrency > 1 else "running") if active_jobs else "between_methods"
+        )
+        state.update(
+            status=status,
+            method=",".join(active_jobs) if active_jobs else None,
+            training_pid=next(iter(active_jobs.values()))["pid"] if active_jobs else None,
+            active_jobs={m: dict(info) for m, info in active_jobs.items()},
+            updated=now(),
+        )
+        if obs is not None:
+            state["gpu_observation"] = obs
         write(path, state)
 
-    with (folder / "gpu_samples.jsonl").open("a", encoding="utf-8") as log:
-        for method in lane["order"]:
-            if method in done_methods:
-                print(f"{now()} seed{seed} GPU{lane['gpu']}: skipping already completed {method}", flush=True)
-                continue
-            print(f"{now()} seed{seed} GPU{lane['gpu']}: starting {method}", flush=True)
-            monitor = {"gpu_query_errors": 0}
-            returncode, failure = None, None
-            process = None
-            launch_log = folder / f"{method}.launch.log"
-            mode = "a" if resume and launch_log.exists() else "w"
-            update("starting", method=method, training_pid=None, run_dir=None, **monitor)
-            try:
-                with launch_log.open(mode, encoding="utf-8") as stream:
-                    env = dict(os.environ)
-                    env.update(plan.get("child_env", {}))
-                    process = subprocess.Popen(
-                        lane["commands"][method], cwd=plan["launch_cwd"], env=env,
-                        stdout=stream, stderr=subprocess.STDOUT)
-                    update("running", training_pid=process.pid, started_method=now())
-                    while True:
+    pending = [m for m in lane["order"] if m not in done_methods]
+    for m in lane["order"]:
+        if m in done_methods:
+            print(f"{now()} seed{seed} GPU{lane['gpu']}: skipping already completed {m}", flush=True)
+
+    def run_one(method, log_stream):
+        if stagger > 0:
+            with launch_lock:
+                if last_launch[0] is not None:
+                    wait = stagger - (time.monotonic() - last_launch[0])
+                    if wait > 0:
+                        time.sleep(wait)
+                last_launch[0] = time.monotonic()
+
+        print(f"{now()} seed{seed} GPU{lane['gpu']}: starting {method}", flush=True)
+        monitor = {"gpu_query_errors": 0}
+        returncode, failure = None, None
+        process = None
+        launch_log = folder / f"{method}.launch.log"
+        mode = "a" if resume and launch_log.exists() else "w"
+        try:
+            with launch_log.open(mode, encoding="utf-8") as stream:
+                env = dict(os.environ)
+                env.update(plan.get("child_env", {}))
+                process = subprocess.Popen(
+                    lane["commands"][method], cwd=plan["launch_cwd"], env=env,
+                    stdout=stream, stderr=subprocess.STDOUT)
+                with state_lock:
+                    active_jobs[method] = {"pid": process.pid, "started": now()}
+                    sync_state()
+                while True:
+                    try:
+                        returncode = process.wait(timeout=plan["gpu_sample_seconds"])
+                        break
+                    except subprocess.TimeoutExpired:
                         try:
-                            returncode = process.wait(timeout=plan["gpu_sample_seconds"])
-                            break
-                        except subprocess.TimeoutExpired:
-                            try:
-                                obs = {"ts": now(), "method": method, "pid": process.pid, **observe_gpu(lane["gpu"])}
-                            except Exception as err:
-                                obs = {"ts": now(), "method": method, "pid": process.pid, "error": str(err)}
-                                monitor["gpu_query_errors"] += 1
-                            log.write(json.dumps(obs) + "\n")
-                            log.flush()
-                            update("running", gpu_observation=obs, **monitor)
-                runs = sorted(folder.glob(f"[0-9]*_{method}_seed{seed}_*"))
-                completed_runs = [r for r in runs if (r / "experiment_summary.json").is_file()
-                                  and read(r / "experiment_summary.json").get("status") == "completed"]
-                if returncode != 0 or not completed_runs:
-                    failure = f"{method} did not complete (exit={returncode}, run directories={len(runs)})"
-                else:
-                    chosen = completed_runs[-1]
-                    result_row(chosen, seed, method, lane["gpu"], **monitor)
+                            obs = {"ts": now(), "method": method, "pid": process.pid, **observe_gpu(lane["gpu"])}
+                        except Exception as err:
+                            obs = {"ts": now(), "method": method, "pid": process.pid, "error": str(err)}
+                            monitor["gpu_query_errors"] += 1
+                        with log_lock:
+                            log_stream.write(json.dumps(obs) + "\n")
+                            log_stream.flush()
+                        with state_lock:
+                            sync_state(obs=obs)
+            runs = sorted(folder.glob(f"[0-9]*_{method}_seed{seed}_*"))
+            completed_runs = [r for r in runs if (r / "experiment_summary.json").is_file()
+                              and read(r / "experiment_summary.json").get("status") == "completed"]
+            if returncode != 0 or not completed_runs:
+                failure = f"{method} did not complete (exit={returncode}, run directories={len(runs)})"
+            else:
+                chosen = completed_runs[-1]
+                result_row(chosen, seed, method, lane["gpu"], **monitor)
+                with state_lock:
                     state["completed"].append({
                         "method": method, "run_dir": str(chosen), "returncode": returncode,
                         "log_path": str(launch_log), "ended": now(), **monitor,
                     })
                     done_methods.add(method)
-                    # Remove any prior failed entry for this method on successful resume.
                     state["failed"] = [f for f in state["failed"] if f["method"] != method]
-            except Exception as error:
-                failure = f"{type(error).__name__}: {error}"
-                if process is not None:
-                    returncode = reap_child(process)
-            if failure is not None:
-                state["failed"].append({
-                    "method": method, "returncode": returncode, "log_path": str(launch_log),
-                    "error": failure, "ended": now(), **monitor,
-                })
-                print(f"seed{seed}: {failure}; continuing to the next method.", flush=True)
-            update("between_methods", training_pid=None, **monitor)
+                print(f"{now()} seed{seed} GPU{lane['gpu']}: completed {method} -> {chosen.name}", flush=True)
+        except Exception as error:
+            failure = f"{type(error).__name__}: {error}"
+            if process is not None:
+                returncode = reap_child(process)
+        finally:
+            with state_lock:
+                active_jobs.pop(method, None)
+                if failure is not None:
+                    state["failed"].append({
+                        "method": method, "returncode": returncode, "log_path": str(launch_log),
+                        "error": failure, "ended": now(), **monitor,
+                    })
+                    print(f"seed{seed}: {failure}; continuing lane.", flush=True)
+                sync_state()
             summarize(plan, batch)
-        update("completed_with_failures" if state["failed"] else "completed", method=None, training_pid=None)
+
+    with (folder / "gpu_samples.jsonl").open("a", encoding="utf-8") as log_stream:
+        if concurrency <= 1:
+            for method in pending:
+                run_one(method, log_stream)
+        else:
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                futures = [pool.submit(run_one, method, log_stream) for method in pending]
+                for fut in as_completed(futures):
+                    fut.result()
+        with state_lock:
+            sync_state(status_override="completed_with_failures" if state["failed"] else "completed")
     return state
 
 
-def run_gpu_group(batch, seeds, plan, resume=False):
+def run_gpu_group(batch, seeds, plan, resume=False, max_parallel_per_gpu=None):
     states = []
     for seed in seeds:
-        states.append(run_seed_lane(batch, seed, plan, resume=resume))
+        states.append(run_seed_lane(batch, seed, plan, resume=resume, max_parallel_per_gpu=max_parallel_per_gpu))
     return states
 
 
-def run(batch=BATCH, resume=False):
+def run(batch=BATCH, resume=False, max_parallel_per_gpu=None):
     batch = Path(batch).absolute()
     plan = read(batch / "group_config.json")
     for relative, expected in plan["runtime_sha256"].items():
@@ -376,14 +442,15 @@ def run(batch=BATCH, resume=False):
         for method, command in lane["commands"].items():
             parse_config(command[3:])
 
-    # Group seeds by GPU so different GPUs run in parallel while same GPU runs strictly serially.
+    # Group seeds by GPU so different GPUs run in parallel while each GPU obeys concurrency_per_gpu.
     by_gpu = {}
     for seed, lane in plan["seeds"].items():
         by_gpu.setdefault(lane["gpu"], []).append(int(seed))
 
     failures = []
     with ThreadPoolExecutor(max_workers=len(by_gpu)) as pool:
-        jobs = {pool.submit(run_gpu_group, batch, seeds, plan, resume): gpu for gpu, seeds in by_gpu.items()}
+        jobs = {pool.submit(run_gpu_group, batch, seeds, plan, resume, max_parallel_per_gpu): gpu
+                for gpu, seeds in by_gpu.items()}
         for job in as_completed(jobs):
             try:
                 for state in job.result():
@@ -403,14 +470,18 @@ def main():
         command.add_argument("--batch", type=Path, default=BATCH)
         if action == "prepare":
             command.add_argument("--gpus", type=int, nargs="+", default=[0])
+            command.add_argument("--max-parallel-per-gpu", type=int, default=1)
+            command.add_argument("--stagger-seconds", type=int, default=25)
         if action == "run":
             command.add_argument("--resume", action="store_true")
+            command.add_argument("--max-parallel-per-gpu", type=int, default=None)
     args = parser.parse_args()
     batch = args.batch.absolute()
     if args.action == "prepare":
-        prepare(batch, args.gpus)
+        prepare(batch, args.gpus, max_parallel_per_gpu=args.max_parallel_per_gpu,
+                stagger_seconds=args.stagger_seconds)
     elif args.action == "run":
-        run(batch, resume=args.resume)
+        run(batch, resume=args.resume, max_parallel_per_gpu=args.max_parallel_per_gpu)
     else:
         plan = read(batch / "group_config.json")
         if args.action == "summarize":

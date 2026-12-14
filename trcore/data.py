@@ -10,7 +10,7 @@ from sklearn.model_selection import train_test_split
 import torch
 from torch.utils.data import Dataset, Sampler
 
-from .config import ROOT
+from .config import CMAPSS_TASKS, PSM_TASKS, ROOT
 
 PROMPTS = {
     "cwru": "Diagnose the fault based on the vibration signal: ",
@@ -19,9 +19,10 @@ PROMPTS = {
     "xjtu-sy": "Predict the remaining useful life based on the vibration signal: ",
 }
 PROMPTS.update({"cwru-12k-4": PROMPTS["cwru"], "cmapss-full": PROMPTS["cmapss"],
-                "psm-old": PROMPTS["psm"], "cwru-v2": PROMPTS["cwru"], "cmapss-v2": PROMPTS["cmapss"]})
+                "cwru-v2": PROMPTS["cwru"], "cmapss-v2": PROMPTS["cmapss"]})
+PROMPTS.update(dict.fromkeys(PSM_TASKS, PROMPTS["psm"]))
 RUL_SCALES = {"cmapss": 125.0, "cmapss-full": 125.0, "cmapss-v2": 125.0, "xjtu-sy": 100.0}
-CLASSIFICATION_TASKS = {"cwru", "cwru-12k-4", "cwru-v2", "psm", "psm-old"}
+CLASSIFICATION_TASKS = {"cwru", "cwru-12k-4", "cwru-v2", *PSM_TASKS}
 CMAPSS_SUBSETS = ("FD001", "FD002", "FD003", "FD004")
 NPY_FILES = ("x_train.npy", "y_train.npy", "x_test.npy", "y_test.npy")
 
@@ -48,7 +49,12 @@ def engine_split(folder, labels, ratio, seed):
     if multi_subset and metadata.get("subsets") != list(subsets):
         raise ValueError("CMAPSS multi-subset order must be FD001, FD002, FD003, FD004")
     candidates = ([Path(metadata["raw_dir"])] if metadata.get("raw_dir") else [])
-    candidates += [ROOT / "data/raw/cmapss_raw", folder.parent / "cmapss_raw"]
+    candidates += [
+        ROOT / "data/raw/cmapss_raw",
+        folder.parent.parent / "raw/cmapss_raw",
+        folder.resolve().parent.parent / "raw/cmapss_raw",
+        folder.parent / "cmapss_raw",
+    ]
     raw_dir = next((path for path in candidates
                     if all((path / f"train_{subset}.txt").is_file() for subset in subsets)), None)
     if raw_dir is None:
@@ -234,6 +240,25 @@ def cwru_v2_split(folder, labels, ratio, seed):
     return train, val, extra
 
 
+def psm_v2_split(folder, labels):
+    """Use the pre-windowing time split. Validation follows training in the same NPY."""
+    path = folder / "summary.json"
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    offsets = [0, 52704, 70272, 87841]
+    window, stride = 100, 10
+    counts = [(end - start - window) // stride + 1 for start, end in zip(offsets, offsets[1:])]
+    if (metadata.get("dataset") != "PSM V2" or metadata.get("split_offsets") != offsets
+            or metadata.get("window_size") != window or metadata.get("stride") != stride
+            or [metadata.get(f"{split}_windows") for split in ("train", "validation", "test")] != counts):
+        raise ValueError("Unexpected psm-v2 preparation or chronological split")
+    train, val, test = counts
+    if len(labels) != train + val or len(np.load(folder / "y_test.npy", mmap_mode="r")) != test:
+        raise ValueError("psm-v2 label counts do not match the prepared time intervals")
+    extra = {"strategy": "fixed_chronological_60_20_20", "split_offsets": offsets,
+             "window_size": window, "stride": stride, "summary_sha256": digest(path)}
+    return list(range(train)), list(range(train, train + val)), extra
+
+
 def build_manifest(root, tasks, ratio, seed):
     root = Path(root)
     entries = {}
@@ -244,6 +269,8 @@ def build_manifest(root, tasks, ratio, seed):
             train, val, extra = engine_split(folder, labels, ratio, seed)
         elif task == "cwru-v2":
             train, val, extra = cwru_v2_split(folder, labels, ratio, seed)
+        elif task == "psm-v2":
+            train, val, extra = psm_v2_split(folder, labels)
         else:
             if task in CLASSIFICATION_TASKS:
                 strata = labels
@@ -261,15 +288,21 @@ def build_manifest(root, tasks, ratio, seed):
             "source_sha256": {name: digest(folder / name) for name in NPY_FILES}, **extra,
         }
     limitations = []
-    if (set(tasks) & {"cwru", "psm", "psm-old"}) or (not set(tasks) & {"cwru-12k-4", "cwru-v2"}):
+    if (set(tasks) & {"cwru", "psm", "psm-old"}) or (not set(tasks) & {"cwru-12k-4", "cwru-v2", "psm-v2"}):
         limitations.append("CWRU/PSM lack source-recording IDs and original scaler provenance; window-level holdout cannot certify absence of pre-existing leakage.")
     if "cwru-12k-4" in tasks:
         limitations.append("CWRU-12k-4 train/test are chronological with a guard gap; validation is a stratified window holdout within the training pool, whose scaler includes validation windows. Recording identity is shared across splits.")
     if "cwru-v2" in tasks:
         limitations.append("CWRU-v2 train/test are cross-load whole-recording disjoint (0/1/2 HP vs 3 HP); validation holds out non-overlapping windows (contiguous 20% blocks on oversampled Normal recordings with zero sample overlap), while the saved scaler was fit on the full 0/1/2 HP training pool.")
+    test_policy = "Original test membership; evaluate only after validation checkpoint selection."
+    if "psm-v2" in tasks:
+        test_policy = ("PSM-v2 uses the final 20% of the labeled stream. Other test sets are unchanged. "
+                       "Evaluate only after validation checkpoint selection.")
+        limitations.append("PSM-v2 uses the labeled test.csv series for a supervised 60/20/20 temporal split. "
+                           "The held-out final 20% is evaluated every 10 minutes.")
     return {"version": 1, "mode": "train_holdout", "seed": seed, "validation_ratio": ratio,
             "data_root": str(root.resolve()), "tasks": entries,
-            "test_policy": "Original test membership; evaluate only after validation checkpoint selection.",
+            "test_policy": test_policy,
             "limitations": limitations}
 
 
@@ -278,7 +311,7 @@ def validate_manifest(manifest, expected):
         raise ValueError("Manifest must use train_holdout with the requested split seed")
     if manifest.get("validation_ratio") != expected["validation_ratio"]:
         raise ValueError("Manifest validation ratio differs from requested ratio")
-    if set(expected["tasks"]) & {"cmapss-full", "cmapss-v2"}:
+    if set(expected["tasks"]) & {"cmapss-full", "cmapss-v2", "psm-v2"}:
         for key in ("version", "data_root", "test_policy", "limitations"):
             if manifest.get(key) != expected[key]:
                 raise ValueError(f"Manifest mismatch: {key}")
@@ -291,6 +324,8 @@ def validate_manifest(manifest, expected):
                 raise ValueError(f"Manifest mismatch for {task}/{key}")
         if task in {"cwru-12k-4", "cwru-v2", "psm-old"} and entry.get("strategy") != fresh["strategy"]:
             raise ValueError(f"Manifest mismatch for {task}/strategy")
+        if task == "psm-v2" and entry != fresh:
+            raise ValueError("PSM-v2 manifest mismatch for prepared time split")
         if task == "cwru-v2":
             for key in ("train_loads_hp", "test_loads_hp", "dropped_overlap_windows", "train_val_sample_overlap", "normal_val_blocks"):
                 if entry.get(key) != fresh[key]:
@@ -429,9 +464,16 @@ class Collator:
                  "input_ids": prompt["input_ids"].repeat(len(rows), 1),
                  "attention_mask": prompt["attention_mask"].repeat(len(rows), 1),
                  "targets": targets, "indices": [row["index"] for row in rows]}
-        if self.config.output_mode == "hybrid" and task in RUL_SCALES:
+        mode = self.config.output_mode
+        if (mode == "hybrid" and task in RUL_SCALES) or (mode == "numeric_expectation" and task in CMAPSS_TASKS):
             return batch
-        labels = [str(int(x)) if task not in RUL_SCALES else f"{x:.4f}" for x in targets.tolist()]
+        integer_rul = mode == "integer_text" and task in CMAPSS_TASKS
+        if integer_rul and not all(x.is_integer() for x in targets.tolist()):
+            raise ValueError("integer_text requires integer C-MAPSS RUL labels")
+        if task not in RUL_SCALES or integer_rul:
+            labels = [str(int(x)) for x in targets.tolist()]
+        else:
+            labels = [f"{x:.4f}" for x in targets.tolist()]
         encoded = self.tokenizer(labels, padding="max_length", max_length=self.config.target_length,
                                  truncation=False, return_tensors="pt")["input_ids"]
         if encoded.shape[1] > self.config.target_length:

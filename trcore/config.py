@@ -5,14 +5,18 @@ from dataclasses import asdict, dataclass
 import math
 from pathlib import Path
 
-from .layer_routing import LAYER_ROUTING_MODES
+from .layer_routing import ROUTING_MODES
 
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX_SHARING = ("separate", "ffn_cross", "self_attn_cross", "attn_cross")
-LORA_RANKS = {"lora16": 16, "lora1": 1}
+LORA_RANKS = {"lora16": 16, "lora8": 8, "lora4": 4, "lora1": 1}
 METHODS = (*LORA_RANKS, "matrix_tr", "block_tr", "sublayer_tr")
 COMPUTE_MODES = ("dense", "uv", "grouped_uv", "icr_uv", "direct")
-TASKS = ("cwru", "cmapss", "psm", "xjtu-sy", "cwru-12k-4", "cmapss-full", "psm-old", "cwru-v2", "cmapss-v2")
+SELECTION_MODES = ("equal_relative", "worst_plus_mean")
+OUTPUT_MODES = ("text", "hybrid", "integer_text", "numeric_expectation")
+CMAPSS_TASKS = ("cmapss", "cmapss-full", "cmapss-v2")
+PSM_TASKS = ("psm", "psm-old", "psm-v2")
+TASKS = ("cwru", "cmapss", "psm", "xjtu-sy", "cwru-12k-4", "cmapss-full", "psm-old", "cwru-v2", "cmapss-v2", "psm-v2")
 
 
 @dataclass
@@ -28,6 +32,9 @@ class Config:
     layer_routing: str = "none"
     routing_bank_size: int = 0
     routing_temperature: float = 1.0
+    routing_context_dim: int = 16
+    routing_balance_weight: float = 0.001
+    routing_use_fft: bool = True
     lora_rank: int | None = None
     lora_alpha: int | None = None
     adapter_dropout: float = 0.1
@@ -56,6 +63,8 @@ class Config:
     patience: int = 10
     min_epochs: int = 20
     min_delta: float = 0.001
+    selection_mode: str = "equal_relative"
+    selection_rul_reference: float = 0.0
     balance_weight: float = 0.1
     keep_checkpoints: int = 3
     profile_flops: bool = False
@@ -75,14 +84,22 @@ class Config:
             raise ValueError(f"method must be one of {METHODS}")
         if self.task_layer_cores and self.method != "matrix_tr":
             raise ValueError("--task-layer-cores currently requires matrix_tr")
-        if self.layer_routing not in LAYER_ROUTING_MODES:
-            raise ValueError(f"layer_routing must be one of {LAYER_ROUTING_MODES}")
+        if self.layer_routing not in ROUTING_MODES:
+            raise ValueError(f"layer_routing must be one of {ROUTING_MODES}")
+        if self.layer_routing == "sparse_routing" and self.compute != "grouped_uv":
+            raise ValueError("sparse_routing requires --compute grouped_uv")
         if self.layer_routing != "none" and (self.method != "matrix_tr" or self.task_layer_cores):
             raise ValueError("--layer-routing requires matrix_tr and is mutually exclusive with --task-layer-cores")
         if type(self.routing_bank_size) is not int or self.routing_bank_size < 0:
             raise ValueError("routing_bank_size must be an integer and nonnegative")
         if not math.isfinite(self.routing_temperature) or self.routing_temperature <= 0:
             raise ValueError("routing_temperature must be finite and positive")
+        if type(self.routing_context_dim) is not int or self.routing_context_dim < 1:
+            raise ValueError("routing_context_dim must be a positive integer")
+        if not math.isfinite(self.routing_balance_weight) or self.routing_balance_weight < 0:
+            raise ValueError("routing_balance_weight must be finite and nonnegative")
+        if type(self.routing_use_fft) is not bool:
+            raise ValueError("routing_use_fft must be a boolean")
         if self.sharing not in MATRIX_SHARING or self.block_sharing not in {"separate", "block_cross"}:
             raise ValueError("Invalid sharing mode")
         if self.compute not in COMPUTE_MODES:
@@ -111,8 +128,10 @@ class Config:
             raise ValueError("teacher_decay must be less than 1")
         if type(self.teacher_rampup_steps) is not int or self.teacher_rampup_steps < 0:
             raise ValueError("teacher_rampup_steps must be an integer and nonnegative")
-        if self.output_mode not in {"text", "hybrid"}:
-            raise ValueError("output_mode must be text or hybrid")
+        if self.output_mode not in OUTPUT_MODES:
+            raise ValueError(f"output_mode must be one of {OUTPUT_MODES}")
+        if self.output_mode == "numeric_expectation" and "xjtu-sy" in self.tasks:
+            raise ValueError("numeric_expectation uses the C-MAPSS grid and does not support xjtu-sy")
         if self.sampling not in {"softmax_size", "proportional", "uniform", "exhaustive"}:
             raise ValueError("Unknown sampling policy")
         if self.device not in {"cuda", "cpu"}:
@@ -125,7 +144,9 @@ class Config:
         for name in ("tr_scale", "learning_rate", "regression_weight", "max_grad_norm", "lora_alpha"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be finite and positive")
-        for name in ("weight_decay", "min_delta", "balance_weight"):
+        if self.selection_mode not in SELECTION_MODES:
+            raise ValueError(f"selection_mode must be one of {SELECTION_MODES}")
+        for name in ("weight_decay", "min_delta", "balance_weight", "selection_rul_reference"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
         if not 0 < self.validation_ratio < 1 or not 0 <= self.adapter_dropout < 1 or not 0 <= self.warmup_ratio < 1:
@@ -146,9 +167,10 @@ class Config:
 def parse_config(argv=None):
     parser = argparse.ArgumentParser(description="Clean TR experiments; --dry-run never loads a model or trains.")
     defaults = Config()
-    choices = {"method": METHODS, "sharing": MATRIX_SHARING, "layer_routing": LAYER_ROUTING_MODES,
+    choices = {"method": METHODS, "sharing": MATRIX_SHARING, "layer_routing": ROUTING_MODES,
                "block_sharing": ("separate", "block_cross"), "compute": COMPUTE_MODES,
-               "output_mode": ("text", "hybrid"), "cross_kv_dropout": ("shared", "independent"),
+               "selection_mode": SELECTION_MODES,
+               "output_mode": OUTPUT_MODES, "cross_kv_dropout": ("shared", "independent"),
                "sampling": ("softmax_size", "proportional", "uniform", "exhaustive"), "device": ("cuda", "cpu")}
     for name, value in asdict(defaults).items():
         if name in {"protocol", "lora_rank"}:

@@ -1,4 +1,4 @@
-"""Numeric time-series embeddings + T5, with text or hybrid output."""
+"""Time-series embeddings with T5 generation, numeric token expectation or hybrid output."""
 
 import importlib.metadata
 from pathlib import Path
@@ -9,8 +9,25 @@ from torch.nn import functional as F
 from transformers import T5ForConditionalGeneration, T5Tokenizer
 
 from .adapters import Execution, install_adapters
-from .config import LORA_RANKS
+from .config import CMAPSS_TASKS, LORA_RANKS
 from .data import RUL_SCALES
+from .layer_routing import RegimeContextEncoder
+
+
+NUMERIC_RUL_VALUES = tuple(range(0, 126, 5))
+
+
+def numeric_rul_token_ids(tokenizer):
+    """Use bare numeric vocabulary entries, avoiding SentencePiece's leading space."""
+    ids = []
+    for value in NUMERIC_RUL_VALUES:
+        text = str(value)
+        token_id = tokenizer.convert_tokens_to_ids(text)
+        if (not isinstance(token_id, int) or token_id < 0 or token_id == tokenizer.unk_token_id
+                or token_id in ids or tokenizer.decode([token_id], skip_special_tokens=True) != text):
+            raise ValueError(f"Expected a distinct single numeric token for C-MAPSS RUL {text}")
+        ids.append(token_id)
+    return tuple(ids)
 
 
 def dependency_info():
@@ -31,12 +48,19 @@ def dependency_info():
 
 
 class TimeSeriesModel(nn.Module):
-    def __init__(self, backbone, config, input_dim):
+    def __init__(self, backbone, config, input_dim, numeric_token_ids=None):
         super().__init__()
         self.settings = config.validate()
         hidden = backbone.config.d_model
         self.ts_projection = nn.Linear(input_dim, hidden)
         self.regression_head = nn.Linear(hidden, 1) if config.output_mode == "hybrid" and any(t in RUL_SCALES for t in config.tasks) else None
+        if config.output_mode == "numeric_expectation" and any(t in CMAPSS_TASKS for t in config.tasks):
+            if (numeric_token_ids is None or len(numeric_token_ids) != len(NUMERIC_RUL_VALUES)
+                    or any(not isinstance(i, int) or not 0 <= i < backbone.config.vocab_size for i in numeric_token_ids)
+                    or len(set(numeric_token_ids)) != len(NUMERIC_RUL_VALUES)):
+                raise ValueError("numeric_expectation requires 26 distinct numeric_token_ids in the T5 vocabulary")
+            self.register_buffer("numeric_token_ids", torch.tensor(numeric_token_ids, dtype=torch.long), persistent=False)
+            self.register_buffer("numeric_values", torch.tensor(NUMERIC_RUL_VALUES, dtype=torch.float32), persistent=False)
         # Head initialization is independent of adaptation method/parameter count.
         rng = torch.Generator().manual_seed(config.seed + 10000)
         nn.init.xavier_uniform_(self.ts_projection.weight, generator=rng)
@@ -46,6 +70,12 @@ class TimeSeriesModel(nn.Module):
             nn.init.zeros_(self.regression_head.bias)
         self.execution = Execution(config.compute, config.cross_kv_dropout)
         self.backbone, self.adapter_report = install_adapters(backbone, config, self.execution)
+        self.regime_encoder = (
+            RegimeContextEncoder(input_dim, config.routing_context_dim,
+                                 use_fft=config.routing_use_fft,
+                                 dropout=config.adapter_dropout, seed=config.seed)
+            if config.layer_routing == "dynamic_core_bank" else None
+        )
         self.backbone.config.use_cache = False
 
     @property
@@ -59,10 +89,29 @@ class TimeSeriesModel(nn.Module):
         mask = torch.cat([batch["attention_mask"].new_ones(ts.shape[:2]), batch["attention_mask"]], dim=1)
         return embeddings, mask
 
+    def _regime_context(self, batch):
+        if self.regime_encoder is None:
+            return None
+        return self.regime_encoder(batch["series"])
+
+    def _numeric_rul(self, embeddings, mask, targets):
+        query = torch.full((embeddings.shape[0], 1), self.base.config.decoder_start_token_id,
+                           dtype=torch.long, device=embeddings.device)
+        output = self.backbone(inputs_embeds=embeddings, attention_mask=mask,
+                               decoder_input_ids=query, use_cache=False, return_dict=True)
+        logits = output.logits[:, 0].index_select(-1, self.numeric_token_ids)
+        predictions = (logits.softmax(dim=-1) * self.numeric_values).sum(dim=-1)
+        # Only the CE target is discretized. Predictions and metric targets stay continuous.
+        nearest = (targets[:, None] - self.numeric_values).abs().argmin(dim=-1)
+        return {"loss": F.cross_entropy(logits, nearest), "predictions": predictions}
+
     def forward(self, batch):
-        with self.execution.scope(batch["task"]):
+        context = self._regime_context(batch)
+        with self.execution.scope(batch["task"], context=context):
             embeddings, mask = self.embeddings(batch)
-            if self.regression_head is not None and batch["task"] in RUL_SCALES:
+            if self.settings.output_mode == "numeric_expectation" and batch["task"] in CMAPSS_TASKS:
+                result = self._numeric_rul(embeddings, mask, batch["targets"])
+            elif self.regression_head is not None and batch["task"] in RUL_SCALES:
                 encoder = self.base.encoder(inputs_embeds=embeddings, attention_mask=mask, return_dict=True)
                 query = torch.full((embeddings.shape[0], 1), self.base.config.decoder_start_token_id,
                                    dtype=torch.long, device=embeddings.device)
@@ -72,15 +121,21 @@ class TimeSeriesModel(nn.Module):
                 normalized = torch.sigmoid(self.regression_head(decoder.last_hidden_state[:, 0])).squeeze(-1)
                 scale = RUL_SCALES[batch["task"]]
                 loss = F.mse_loss(normalized, batch["targets"] / scale) * self.settings.regression_weight
-                return {"loss": loss, "predictions": normalized * scale}
-            output = self.backbone(inputs_embeds=embeddings, attention_mask=mask,
-                                   decoder_input_ids=batch["decoder_input_ids"], labels=batch["labels"],
-                                   use_cache=False, return_dict=True)
-            return {"loss": output.loss, "logits": output.logits}
+                result = {"loss": loss, "predictions": normalized * scale}
+            else:
+                output = self.backbone(inputs_embeds=embeddings, attention_mask=mask,
+                                       decoder_input_ids=batch["decoder_input_ids"], labels=batch["labels"],
+                                       use_cache=False, return_dict=True)
+                result = {"loss": output.loss, "logits": output.logits}
+            aux = self.execution.aux_loss()
+            if self.training and aux is not None and self.settings.routing_balance_weight > 0:
+                result["loss"] = result["loss"] + aux * self.settings.routing_balance_weight
+            return result
 
     @torch.no_grad()
     def generate(self, batch):
-        with self.execution.scope(batch["task"]):
+        context = self._regime_context(batch)
+        with self.execution.scope(batch["task"], context=context, record_stats=False):
             embeddings, mask = self.embeddings(batch)
             return self.backbone.generate(inputs_embeds=embeddings, attention_mask=mask,
                                           max_length=10, num_beams=1, do_sample=False, use_cache=True)
@@ -112,4 +167,7 @@ def load_model(config, input_dim):
     backbone = T5ForConditionalGeneration.from_pretrained(config.model_path, local_files_only=True,
                                                          torch_dtype=torch.float32)
     tokenizer = T5Tokenizer.from_pretrained(config.model_path, local_files_only=True, legacy=True)
-    return TimeSeriesModel(backbone, config, input_dim), tokenizer
+    ids = None
+    if config.output_mode == "numeric_expectation" and any(t in CMAPSS_TASKS for t in config.tasks):
+        ids = numeric_rul_token_ids(tokenizer)
+    return TimeSeriesModel(backbone, config, input_dim, numeric_token_ids=ids), tokenizer

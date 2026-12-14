@@ -9,7 +9,7 @@ import torch
 from trcore.config import Config, parse_config
 from trcore.data import TaskBatchSampler, build_manifest, validate_manifest
 from trcore.engine import TopCheckpoints
-from trcore.metrics import EarlyStop, selection_score, task_metrics
+from trcore.metrics import EarlyStop, compute_rul_references, selection_score, task_metrics
 
 
 class SamplingTests(unittest.TestCase):
@@ -57,8 +57,24 @@ class ProtocolTests(unittest.TestCase):
         self.assertAlmostEqual(values["rmse"], (500 / 3) ** 0.5)
 
     def test_selection_and_early_stop(self):
-        score, errors = selection_score({"cwru": {"f1": 0.9}, "psm": {"f1": 0.8}, "cmapss": {"rmse": 25}})
-        self.assertAlmostEqual(score, 0.2 + 0.1 * (0.5 / 3))
+        # Default equal_relative mode with explicit R0=20.0: (0.1 + 0.2 + 25/20) / 3 = 1.55 / 3
+        score, errors = selection_score({"cwru": {"f1": 0.9}, "psm": {"f1": 0.8}, "cmapss": {"rmse": 25}},
+                                        rul_references={"cmapss": 20.0})
+        self.assertAlmostEqual(score, (0.1 + 0.2 + 1.25) / 3.0)
+        self.assertAlmostEqual(errors["cmapss"], 1.25)
+        # Legacy worst_plus_mean mode remains exact when requested
+        legacy, _ = selection_score({"cwru": {"f1": 0.9}, "psm": {"f1": 0.8}, "cmapss": {"rmse": 25}},
+                                    mode="worst_plus_mean")
+        self.assertAlmostEqual(legacy, 0.2 + 0.1 * (0.5 / 3))
+        # compute_rul_references uses training indices only (auto std) or explicit fixed R0
+        class ToyTrain:
+            y = np.array([10.0, 20.0, 30.0, 999.0])
+            indices = np.array([0, 1, 2])
+        refs_auto = compute_rul_references({"cwru": ToyTrain(), "cmapss": ToyTrain()}, 0.0)
+        self.assertEqual(set(refs_auto), {"cmapss"})
+        self.assertAlmostEqual(refs_auto["cmapss"], float(np.std([10.0, 20.0, 30.0])))
+        refs_fixed = compute_rul_references({"cmapss": ToyTrain()}, 20.0)
+        self.assertEqual(refs_fixed, {"cmapss": 20.0})
         stopper = EarlyStop(2, 3, 0.01)
         self.assertFalse(stopper.update(1, 1))
         self.assertFalse(stopper.update(1, 2))
@@ -90,6 +106,10 @@ class ProtocolTests(unittest.TestCase):
             Config(compute="icr_uv", cross_kv_dropout="independent").validate()
         with self.assertRaises(ValueError):
             Config(gpu="0,1").validate()
+        with self.assertRaises(ValueError):
+            Config(selection_mode="unknown").validate()
+        with self.assertRaises(ValueError):
+            Config(selection_rul_reference=-1.0).validate()
 
     def test_fixed_lora_ranks_keep_default_scaling(self):
         for method, rank in (("lora1", 1), ("lora16", 16)):

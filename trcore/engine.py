@@ -19,8 +19,8 @@ from transformers import get_linear_schedule_with_warmup
 
 from .config import ROOT
 from .data import Collator, TaskBatchSampler, digest, load_data
-from .layer_routing import export_routing_diagnostics
-from .metrics import EarlyStop, selection_score, task_metrics
+from .layer_routing import export_routing_diagnostics, reset_routing_stats
+from .metrics import EarlyStop, compute_rul_references, selection_score, task_metrics
 from .model import dependency_info, load_model
 from .teacher import MeanTeacher
 
@@ -267,9 +267,13 @@ def train(config, run):
                         generator=torch.Generator().manual_seed(config.seed))
     total_steps = len(loader) * config.epochs
     warmup = math.ceil(total_steps * config.warmup_ratio)
+    rul_references = compute_rul_references(datasets["train"], config.selection_rul_reference)
+    selection_policy = {"mode": config.selection_mode, "rul_references": rul_references,
+                        "balance_weight": config.balance_weight}
     sampling = {"policy": config.sampling, "steps_per_epoch": len(loader), "max_steps": total_steps,
                 "task_probabilities": dict(zip(config.tasks, sampler.probabilities.tolist())),
                 "train_sizes": {task: len(ds) for task, ds in datasets["train"].items()},
+                "selection_policy": selection_policy,
                 "epoch_definition": "one exhaustive pass" if config.sampling == "exhaustive" else "ceil(sum(train_sizes)/batch_size) weighted full batches; not one pass per sample"}
     write_json(run / "sampling.json", sampling)
     print(json.dumps({"sampling": sampling, "trainable_parameters": model.parameter_report()["trainable"],
@@ -334,7 +338,8 @@ def train(config, run):
         synchronize(device)
         training_seconds = time.perf_counter() - train_start
         metrics = evaluate(model, datasets["validation"], collator, tokenizer, classes, config, device)
-        score, errors = selection_score(metrics, config.balance_weight)
+        score, errors = selection_score(metrics, config.balance_weight,
+                                        mode=config.selection_mode, rul_references=rul_references)
         append_metrics(run, "eval_metrics", epoch, step, metrics, score)
         checkpoints.add(model, epoch, step, score, metrics)
         stop = stopper.update(score, epoch, step >= warmup)
@@ -357,7 +362,14 @@ def train(config, run):
     state = torch.load(run / "checkpoints" / best["file"], map_location="cpu", weights_only=True)
     model.load_trainable_state(state["parameters"])
     test_start = time.perf_counter()
-    test = evaluate(model, datasets["test"], collator, tokenizer, classes, config, device, run / "test_outputs")
+    if config.layer_routing == "dynamic_core_bank":
+        reset_routing_stats(model)
+        model.execution.record_routing_stats = True
+    try:
+        test = evaluate(model, datasets["test"], collator, tokenizer, classes, config, device, run / "test_outputs")
+    finally:
+        if config.layer_routing == "dynamic_core_bank":
+            model.execution.record_routing_stats = False
     synchronize(device)
     append_metrics(run, "test_metrics", best["epoch"], best["step"], test)
     write_json(run / "test_metrics.json", {"checkpoint": best, "tasks": test})
@@ -365,6 +377,7 @@ def train(config, run):
         write_json(run / "routing_weights.json", export_routing_diagnostics(model))
     total_train = sum(row["training_seconds"] for row in records)
     summary = {"status": "completed", "best_checkpoint": best, "best_validation_metrics": state["validation_metrics"],
+               "selection_policy": selection_policy,
                "test_metrics": test, "epochs_completed": len(records), "optimizer_steps": step,
                "task_steps": dict(task_steps), "trainable_parameters": model.parameter_report()["trainable"],
                "training_seconds": total_train, "training_loop_including_eval_save_seconds": loop_seconds,
