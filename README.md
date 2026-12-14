@@ -1,5 +1,7 @@
 # TR：多任务工业时序自适应实验框架
 
+[实验结果索引](results/README.md) · [010 输出方式对比](results/010_DataV2_NoES100_EqualRel_AC_4seeds/comparison.md) · [010 适配器对比](results/010_DataV2_NoES100_EqualRel_AC_4seeds/A_TR_ranks/comparison.md)
+
 独立于历史项目 `TensorRing` 的干净实验框架。本项目仅复用准备好的数据集与预训练 T5-base 权重资产，**不复用**旧项目的 Python 模块、Trainer 子类、内置依赖、实验调度脚本或历史结果。
 
 创建本框架不会自动启动任何训练实验，下文所有命令均为后续使用示例。
