@@ -1,6 +1,6 @@
 # TR 实验结果
 
-归档截至 2026 年 12 月 14 日。下表按批次列出最终测试记录，同一批次的多份报告只计一次。可通过各批次的 JSON 查看统计量，或下载 CSV 核对逐种子结果。
+下表按批次列出测试记录，同一批次的多份报告只计一次。010 的补充实验按种子完成情况自动更新，表中注明计划总量。可通过各批次的 JSON 查看统计量，或下载 CSV 核对逐种子结果。
 
 | 批次 | 对比内容 | 种子数 | 测试记录数 | 结果 |
 | --- | --- | ---: | ---: | --- |
@@ -13,13 +13,15 @@
 | 007 | 更新 CWRU、C-MAPSS，含三次追加共 12 种方法 | 4 | 48 | [汇总](007_DataV2_5methods_4seeds/summary.json) · [明细](007_DataV2_5methods_4seeds/per_seed.csv) |
 | 008 | 6 种方法，固定训练 100 轮 | 4 | 24 | [汇总](008_DataV2_NoES100_4seeds/summary.json) · [明细](008_DataV2_NoES100_4seeds/per_seed.csv) |
 | 009 | 6 种方法，按三个任务的相对误差均值选模 | 4 | 24 | [汇总](009_DataV2_NoES100_EqualRel_4seeds/summary.json) · [明细](009_DataV2_NoES100_EqualRel_4seeds/per_seed.csv) |
-| 010 | T5 原生输出与 TR 秩对比 | 4 | 32 | [Excel](010_DataV2_NoES100_EqualRel_AC_4seeds/TR_010_实验结果.xlsx) · [去重明细](010_DataV2_NoES100_EqualRel_AC_4seeds/all_runs.csv) |
+| 010 | 输出方式、TR 秩、稀疏路由及 LSTM 基线 | 4 | 计划 52 | [扩展 Excel](010_DataV2_NoES100_EqualRel_AC_4seeds/A_comparison/010_results.xlsx) · [去重明细](010_DataV2_NoES100_EqualRel_AC_4seeds/all_runs.csv) |
 
-## 010 的两项对比
+## 010 各项对比
 
 - [A 与 C 的输出对比](010_DataV2_NoES100_EqualRel_AC_4seeds/comparison.md)覆盖 24 次训练。TR4、LoRA1、LoRA16 在每个种子上分别用数字期望 A 和整数文本 C 预测 RUL，形成 [12 对结果](010_DataV2_NoES100_EqualRel_AC_4seeds/paired.csv)。
 - [固定 A 的五种适配器对比](010_DataV2_NoES100_EqualRel_AC_4seeds/A_TR_ranks/comparison.md)覆盖 20 次训练。其中 12 次复用主实验的 A 输出，另 8 次为 TR2、TR1 的追加实验。
-- [合并明细](010_DataV2_NoES100_EqualRel_AC_4seeds/all_runs.csv)按输出、适配器和种子去重。两份原始报告各自的 `per_seed.csv` 和 `summary.json` 保留原统计范围。
+- [010 A 和 LSTM 综合对比](010_DataV2_NoES100_EqualRel_AC_4seeds/A_comparison/comparison.md)加入三种稀疏路由、TR3 和独立训练的两层 LSTM，共 10 种方法、计划 40 次测试。各方法沿用相同的 010 划分及选模方式。LSTM 的分类任务直接输出类别，寿命任务与 A 同用 26 档期望解码。
+- [原 32 次测试 Excel](010_DataV2_NoES100_EqualRel_AC_4seeds/TR_010_实验结果.xlsx)保留初次归档的 A、C 和 TR 秩对比。
+- [合并明细](010_DataV2_NoES100_EqualRel_AC_4seeds/all_runs.csv)按输出、适配器和种子去重。另含 12 次 C 方式测试。各原始报告的 `per_seed.csv` 和 `summary.json` 保留原统计范围。
 
 ## 如何比较
 

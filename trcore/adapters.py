@@ -436,7 +436,8 @@ def install_adapters(backbone, config, execution):
     backbone.tr_groups = groups
     if sparse:
         layouts = sorted({group.stack_layout for group in groups.values()})
-        router = SparseBlockRouter(config.tasks, depth, config.seed, config.routing_temperature, layouts)
+        router = SparseBlockRouter(config.tasks, depth, config.seed, config.routing_temperature, layouts,
+                                   top_k=config.sparse_top_k)
         backbone.tr_block_router = execution.block_router = router
         report["block_router"] = {
             "top_k_per_stack": router.top_k, "depth": depth, "estimator": "straight_through_k_softmax",

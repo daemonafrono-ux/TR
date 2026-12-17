@@ -10,13 +10,15 @@ from .layer_routing import ROUTING_MODES
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX_SHARING = ("separate", "ffn_cross", "self_attn_cross", "attn_cross")
 LORA_RANKS = {"lora16": 16, "lora8": 8, "lora4": 4, "lora1": 1}
-METHODS = (*LORA_RANKS, "matrix_tr", "block_tr", "sublayer_tr")
+METHODS = (*LORA_RANKS, "matrix_tr", "block_tr", "sublayer_tr", "lstm")
+LSTM_TASKS = ("cwru-v2", "cmapss-v2", "psm-old")
 COMPUTE_MODES = ("dense", "uv", "grouped_uv", "icr_uv", "direct")
 SELECTION_MODES = ("equal_relative", "worst_plus_mean")
 OUTPUT_MODES = ("text", "hybrid", "integer_text", "numeric_expectation")
 CMAPSS_TASKS = ("cmapss", "cmapss-full", "cmapss-v2")
-PSM_TASKS = ("psm", "psm-old", "psm-v2")
-TASKS = ("cwru", "cmapss", "psm", "xjtu-sy", "cwru-12k-4", "cmapss-full", "psm-old", "cwru-v2", "cmapss-v2", "psm-v2")
+PSM_TASKS = ("psm", "psm-old", "psm-v2", "psm-grouped")
+TASKS = ("cwru", "cmapss", "psm", "xjtu-sy", "cwru-12k-4", "cmapss-full", "psm-old",
+         "cwru-v2", "cmapss-v2", "psm-v2", "psm-grouped", "tep")
 
 
 @dataclass
@@ -30,6 +32,7 @@ class Config:
     tr_scale: float = 1.0
     task_layer_cores: bool = False
     layer_routing: str = "none"
+    sparse_top_k: int = 8
     routing_bank_size: int = 0
     routing_temperature: float = 1.0
     routing_context_dim: int = 16
@@ -46,6 +49,7 @@ class Config:
     data_root: str = str(ROOT / "data")
     save_root: str = str(ROOT / "save")
     split_manifest: str | None = None
+    initialization: str | None = None
     validation_ratio: float = 0.2
     seed: int = 7
     split_seed: int | None = None
@@ -76,6 +80,7 @@ class Config:
     device: str = "cuda"
     gpu: str | None = None
     name: str | None = None
+    interim_test_epoch: int = 0
 
     def validate(self):
         if self.protocol != "tr-clean-v1":
@@ -88,6 +93,10 @@ class Config:
             raise ValueError(f"layer_routing must be one of {ROUTING_MODES}")
         if self.layer_routing == "sparse_routing" and self.compute != "grouped_uv":
             raise ValueError("sparse_routing requires --compute grouped_uv")
+        if type(self.sparse_top_k) is not int or self.sparse_top_k < 1:
+            raise ValueError("sparse_top_k must be a positive integer")
+        if self.sparse_top_k != 8 and self.layer_routing != "sparse_routing":
+            raise ValueError("--sparse-top-k requires --layer-routing sparse_routing")
         if self.layer_routing != "none" and (self.method != "matrix_tr" or self.task_layer_cores):
             raise ValueError("--layer-routing requires matrix_tr and is mutually exclusive with --task-layer-cores")
         if type(self.routing_bank_size) is not int or self.routing_bank_size < 0:
@@ -121,6 +130,13 @@ class Config:
             raise ValueError("Invalid cross-K/V dropout policy")
         if not self.tasks or len(set(self.tasks)) != len(self.tasks) or set(self.tasks) - set(TASKS):
             raise ValueError(f"Tasks must be unique names from {TASKS}")
+        if self.method == "lstm":
+            if set(self.tasks) != set(LSTM_TASKS) or self.output_mode != "numeric_expectation":
+                raise ValueError(f"lstm requires Batch 010 tasks {LSTM_TASKS} and numeric_expectation")
+            if self.teacher:
+                raise ValueError("lstm does not support Mean Teacher")
+        if "psm-grouped" in self.tasks and len(set(self.tasks).intersection(PSM_TASKS)) > 1:
+            raise ValueError("Mixing psm-grouped with another PSM version can expose held-out timestamps")
         for name in ("teacher_decay", "teacher_weight", "teacher_noise_std"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
@@ -141,6 +157,8 @@ class Config:
         for name in ("tr_rank", "batch_size", "eval_batch_size", "epochs", "patience", "keep_checkpoints", "prompt_length", "target_length"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
+        if type(self.interim_test_epoch) is not int or not 0 <= self.interim_test_epoch < self.epochs:
+            raise ValueError("interim_test_epoch must be 0 (disabled) or an epoch before the final epoch")
         for name in ("tr_scale", "learning_rate", "regression_weight", "max_grad_norm", "lora_alpha"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be finite and positive")
@@ -155,13 +173,20 @@ class Config:
             raise ValueError("Seeds and min_epochs must be nonnegative")
         if self.name is not None and (not self.name or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in self.name)):
             raise ValueError("name accepts only ASCII letters, digits, '_' and '-'")
-        for name in ("model_path", "data_root", "save_root", "split_manifest"):
+        for name in ("model_path", "data_root", "save_root", "split_manifest", "initialization"):
             if getattr(self, name) is not None:
                 setattr(self, name, str(Path(getattr(self, name)).expanduser().absolute()))
         return self
 
     def to_dict(self):
-        return asdict(self)
+        result = asdict(self)
+        if self.layer_routing != "sparse_routing":
+            result.pop("sparse_top_k")
+        if self.initialization is None:
+            result.pop("initialization")
+        if self.interim_test_epoch == 0:
+            result.pop("interim_test_epoch")
+        return result
 
 
 def parse_config(argv=None):

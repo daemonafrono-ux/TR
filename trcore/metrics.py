@@ -56,8 +56,8 @@ def task_metrics(task, targets, predictions, classes=None):
     if not classes or set(truth) - set(classes):
         raise ValueError("Ground truth contains an unknown classification label")
     # Invalid outputs stay invalid, not coerced into a valid negative class.
-    # PSM F1 is one-vs-rest for label '1'; also report exact-match accuracy.
-    score = f1_score(truth, pred, labels=["1"] if task in PSM_TASKS else classes,
+    # PSM and TEP both use one-vs-rest F1 for the detected condition.
+    score = f1_score(truth, pred, labels=["1"] if task in (*PSM_TASKS, "tep") else classes,
                      average="macro", zero_division=0)
     return {"acc": float(100 * accuracy_score(truth, pred)), "f1": float(score),
             "mcc": float(100 * matthews_corrcoef(truth, pred)),

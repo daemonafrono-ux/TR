@@ -1,4 +1,4 @@
-"""CPU checks for 011 task-specific, block-level Top-8 routing."""
+"""CPU checks for task-specific, block-level routing in 010 and 011."""
 
 from collections import Counter
 import unittest
@@ -17,12 +17,12 @@ TASKS = ("cwru-v2", "cmapss-v2", "psm-v2")
 STACKS = ("encoder", "decoder")
 
 
-def model_for_test(*, sparse=True, full=False):
+def model_for_test(*, sparse=True, full=False, top_k=8, tasks=TASKS):
     base = T5ForConditionalGeneration(T5Config(
         vocab_size=32128 if full else 32, d_model=768 if full else 16,
         d_ff=3072 if full else 32, d_kv=64 if full else 8, num_heads=12 if full else 2,
         num_layers=12, num_decoder_layers=12, dropout_rate=0.0, decoder_start_token_id=0))
-    cfg = Config(tasks=TASKS, output_mode="numeric_expectation", adapter_dropout=0.0,
+    cfg = Config(tasks=tasks, output_mode="numeric_expectation", adapter_dropout=0.0, sparse_top_k=top_k,
                  method="matrix_tr", tr_rank=4, sharing="ffn_cross", cross_kv_dropout="independent",
                  compute="grouped_uv" if sparse else "dense",
                  layer_routing="sparse_routing" if sparse else "none", device="cpu")
@@ -49,6 +49,28 @@ def set_routes(model):
 
 
 class SparseRoutingTests(unittest.TestCase):
+    def test_010_sparse_sweep(self):
+        tasks = ("cwru-v2", "cmapss-v2", "psm-old")
+        for k in (4, 6, 8):
+            with self.subTest(k=k):
+                torch.manual_seed(67)
+                model = model_for_test(top_k=k, tasks=tasks)
+                self.assertEqual(model.adapter_report["block_router"]["active_sites"], 16 * k)
+                for group in model.base.tr_groups.values():
+                    with torch.no_grad():
+                        group.g_out.normal_(std=0.03)
+                for task in tasks:
+                    model.zero_grad(set_to_none=True)
+                    model(batch(task))["loss"].backward()
+                    router = model.base.tr_block_router
+                    self.assertTrue((router.logits[task].grad.abs().sum(dim=1) > 0).all())
+                    for stack in STACKS:
+                        ids = router.diagnostics()["tasks"][task][stack]["selected_layers"]
+                        self.assertEqual(len(set(ids)), k)
+        for k in (0, 13):
+            with self.assertRaisesRegex(ValueError, "top_k"):
+                model_for_test(top_k=k)
+
     def test_router_preserves_shared_initialization_and_clears_on_error(self):
         torch.manual_seed(59)
         sparse = model_for_test()

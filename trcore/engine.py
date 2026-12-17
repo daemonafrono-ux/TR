@@ -1,6 +1,7 @@
 """Plain PyTorch loop: no Trainer inheritance, hidden callbacks or global task ID."""
 
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 import json
 import math
@@ -137,6 +138,8 @@ def snapshot(run):
 
 
 def model_fingerprint(config):
+    if config.method == "lstm":
+        return {}  # Trained from scratch, no pretrained files to hash.
     folder = Path(config.model_path)
     files = [folder / "config.json", folder / "spiece.model"]
     weight = folder / "model.safetensors"
@@ -164,7 +167,7 @@ def evaluate(model, datasets, collator, tokenizer, classes, config, device, outp
             if "predictions" in output:
                 pred = output["predictions"].cpu().tolist()
                 if not np.isfinite(pred).all():
-                    raise FloatingPointError(f"Nonfinite regression outputs for {task}")
+                    raise FloatingPointError(f"Nonfinite predictions for {task}")
             else:
                 pred = [s.strip() for s in tokenizer.batch_decode(model.generate(batch), skip_special_tokens=True)]
             targets.extend(labels)
@@ -219,6 +222,45 @@ class TopCheckpoints:
         write_json(self.directory / "index.json", {"best": self.records[0], "retained": self.records})
 
 
+def interim_directory(run, config, best):
+    """Preserve the validation winner even if later epochs evict it from the top K."""
+    target = run / f"at_{config.interim_test_epoch}"
+    saved = target / "checkpoints"
+    saved.mkdir(parents=True)
+    shutil.copy2(run / "checkpoints" / best["file"], saved / best["file"])
+    write_json(saved / "index.json", {"best": best, "retained": [best]})
+    # Keep the true scheduler horizon in the config, including for standalone evaluation.
+    write_json(target / "config.json", config.to_dict())
+    for path in ("backbone_sha256.json", "validation_manifest.json", "parameters.json", "compute_profile.json",
+                 "sampling.json", "dependencies.json", "device.json", "adapter_groups.json", "eval_metrics.jsonl",
+                 "initialization.json", "source_hashes.json", "command.json"):
+        if (run / path).is_file():
+            shutil.copy2(run / path, target / path)
+    return target
+
+
+@contextmanager
+def preserve_training_state(model, device):
+    """Temporarily evaluate older weights without replacing any optimizer parameters."""
+    devices = [device.index or 0] if device.type == "cuda" else []
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    was_training = model.training
+    weights = model.trainable_state()
+    buffers = [(buf, buf.detach().to("cpu", copy=True)) for buf in model.buffers()]
+    with torch.random.fork_rng(devices=devices):
+        try:
+            yield
+        finally:
+            model.load_trainable_state(weights)
+            with torch.no_grad():
+                for buf, saved in buffers:
+                    buf.copy_(saved)
+            model.train(was_training)
+            random.setstate(python_state)
+            np.random.set_state(numpy_state)
+            synchronize(device)
+
+
 def profile_compute(model, datasets, collator, device, batch_size, teacher=None):
     """Optional supported-operator FLOPs, not a hardware FLOPs estimate."""
     profiles = {}
@@ -256,6 +298,14 @@ def train(config, run):
     write_json(run / "validation_manifest.json", manifest)
     write_json(run / "backbone_sha256.json", model_fingerprint(config))
     model, tokenizer = load_model(config, input_dim)
+    epoch_offset = 0
+    if config.initialization:
+        from .initialization import load_initial_weights
+        initialization = load_initial_weights(model, config, run)
+        write_json(run / "initialization.json", initialization)
+        epoch_offset = initialization["sampler_epoch_offset"]
+        print(f"Loaded {initialization['source_run']} at epoch {initialization['source_checkpoint']['epoch']}, "
+              f"fresh AdamW lr={config.learning_rate}, sampler offset={epoch_offset}", flush=True)
     model.to(device)
     collator = Collator(tokenizer, config)
     write_json(run / "parameters.json", model.parameter_report())
@@ -275,6 +325,8 @@ def train(config, run):
                 "train_sizes": {task: len(ds) for task, ds in datasets["train"].items()},
                 "selection_policy": selection_policy,
                 "epoch_definition": "one exhaustive pass" if config.sampling == "exhaustive" else "ceil(sum(train_sizes)/batch_size) weighted full batches; not one pass per sample"}
+    if config.initialization:
+        sampling["sampler_epoch_offset"] = epoch_offset
     write_json(run / "sampling.json", sampling)
     print(json.dumps({"sampling": sampling, "trainable_parameters": model.parameter_report()["trainable"],
                       "adapter_sites": model.adapter_report["site_count"]}, indent=2), flush=True)
@@ -299,9 +351,55 @@ def train(config, run):
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     step, records, task_steps = 0, [], Counter()
+    interim_seconds = 0.0
+
+    def test_best(target, loop_seconds, stop):
+        """Evaluate the best validation checkpoint over the epochs completed so far."""
+        best = checkpoints.records[0]
+        state = torch.load(target / "checkpoints" / best["file"], map_location="cpu", weights_only=True)
+        model.load_trainable_state(state["parameters"])
+        test_start = time.perf_counter()
+        if config.layer_routing == "dynamic_core_bank":
+            reset_routing_stats(model)
+            model.execution.record_routing_stats = True
+        try:
+            test = evaluate(model, datasets["test"], collator, tokenizer, classes, config, device, target / "test_outputs")
+        finally:
+            if config.layer_routing == "dynamic_core_bank":
+                model.execution.record_routing_stats = False
+        synchronize(device)
+        append_metrics(target, "test_metrics", best["epoch"], best["step"], test)
+        write_json(target / "test_metrics.json", {"checkpoint": best, "tasks": test})
+        if config.layer_routing != "none":
+            write_json(target / "routing_weights.json", export_routing_diagnostics(model))
+        total_train = sum(row["training_seconds"] for row in records)
+        summary = {"status": "completed", "best_checkpoint": best, "best_validation_metrics": state["validation_metrics"],
+                   "selection_policy": selection_policy,
+                   "test_metrics": test, "epochs_completed": len(records), "optimizer_steps": step,
+                   "task_steps": dict(task_steps), "trainable_parameters": model.parameter_report()["trainable"],
+                   "training_seconds": total_train, "training_loop_including_eval_save_seconds": loop_seconds,
+                   "mean_training_seconds_per_epoch": total_train / len(records), "mean_training_seconds_per_step": total_train / step,
+                   "test_seconds": time.perf_counter() - test_start, "total_experiment_seconds": time.perf_counter() - started,
+                   "peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 1024**3 if device.type == "cuda" else None,
+                   "epoch_records": records,
+                   "timing_scope": "Synchronized train-phase wall time includes loading/collation, forward/backward, optimizer and train logging; excludes validation/checkpoints/test. No stepwise empty_cache.",
+                   "early_stopped": stop}
+        if config.interim_test_epoch:
+            summary["schedule_epochs"] = config.epochs
+            summary["test_at_epoch"] = len(records)
+            if target == run:
+                summary["interim_evaluation_seconds"] = interim_seconds
+                summary["timing_scope"] += " Training loop time excludes the interim test, total elapsed time includes it."
+        if teacher is not None:
+            summary["teacher"] = teacher.summary()
+        write_json(target / "experiment_summary.json", summary)
+        write_json(target / "progress.json", {"status": "completed", "epochs_completed": len(records),
+                                           "optimizer_steps": step, "best": best})
+        print(json.dumps({k: v for k, v in summary.items() if k != "epoch_records"}, indent=2), flush=True)
+
     loop_start = time.perf_counter()
     for epoch in range(1, config.epochs + 1):
-        sampler.set_epoch(epoch - 1)
+        sampler.set_epoch(epoch_offset + epoch - 1)
         model.train()
         losses = Counter()
         counts = Counter()
@@ -349,50 +447,24 @@ def train(config, run):
                   "mean_training_seconds_per_step": training_seconds / sum(counts.values()),
                   "task_steps": dict(counts), "task_losses": {t: losses[t] / counts[t] for t in counts},
                   "selection_score": score, "normalized_errors": errors, "early_stop_counter": stopper.counter}
+        if config.initialization:
+            record.update(sampler_epoch=epoch_offset + epoch - 1, lr_after_epoch=scheduler.get_last_lr()[0])
         if teacher is not None:
             record["task_supervised_losses"] = {t: supervised_losses[t] / counts[t] for t in counts}
             record["task_consistency_losses"] = {t: consistency_losses[t] / counts[t] for t in counts}
         records.append(record)
         write_json(run / "progress.json", {"status": "running", "last_epoch": record, "best": checkpoints.records[0]})
+        if epoch == config.interim_test_epoch:
+            before_test = time.perf_counter()
+            target = interim_directory(run, config, checkpoints.records[0])
+            print(f"Testing validation winner through epoch {epoch} in {target}", flush=True)
+            with preserve_training_state(model, device):
+                test_best(target, before_test - loop_start, stop)
+            interim_seconds = time.perf_counter() - before_test
         if stop:
             print(f"Early stopping after epoch {epoch}; validation patience={config.patience}", flush=True)
             break
-    loop_seconds = time.perf_counter() - loop_start
-    best = checkpoints.records[0]
-    state = torch.load(run / "checkpoints" / best["file"], map_location="cpu", weights_only=True)
-    model.load_trainable_state(state["parameters"])
-    test_start = time.perf_counter()
-    if config.layer_routing == "dynamic_core_bank":
-        reset_routing_stats(model)
-        model.execution.record_routing_stats = True
-    try:
-        test = evaluate(model, datasets["test"], collator, tokenizer, classes, config, device, run / "test_outputs")
-    finally:
-        if config.layer_routing == "dynamic_core_bank":
-            model.execution.record_routing_stats = False
-    synchronize(device)
-    append_metrics(run, "test_metrics", best["epoch"], best["step"], test)
-    write_json(run / "test_metrics.json", {"checkpoint": best, "tasks": test})
-    if config.layer_routing != "none":
-        write_json(run / "routing_weights.json", export_routing_diagnostics(model))
-    total_train = sum(row["training_seconds"] for row in records)
-    summary = {"status": "completed", "best_checkpoint": best, "best_validation_metrics": state["validation_metrics"],
-               "selection_policy": selection_policy,
-               "test_metrics": test, "epochs_completed": len(records), "optimizer_steps": step,
-               "task_steps": dict(task_steps), "trainable_parameters": model.parameter_report()["trainable"],
-               "training_seconds": total_train, "training_loop_including_eval_save_seconds": loop_seconds,
-               "mean_training_seconds_per_epoch": total_train / len(records), "mean_training_seconds_per_step": total_train / step,
-               "test_seconds": time.perf_counter() - test_start, "total_experiment_seconds": time.perf_counter() - started,
-               "peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 1024**3 if device.type == "cuda" else None,
-               "epoch_records": records,
-               "timing_scope": "Synchronized train-phase wall time includes loading/collation, forward/backward, optimizer and train logging; excludes validation/checkpoints/test. No stepwise empty_cache.",
-               "early_stopped": stop}
-    if teacher is not None:
-        summary["teacher"] = teacher.summary()
-    write_json(run / "experiment_summary.json", summary)
-    write_json(run / "progress.json", {"status": "completed", "epochs_completed": len(records),
-                                       "optimizer_steps": step, "best": best})
-    print(json.dumps({k: v for k, v in summary.items() if k != "epoch_records"}, indent=2), flush=True)
+    test_best(run, time.perf_counter() - loop_start - interim_seconds, stop)
 
 
 def nn_layer_norm_types():

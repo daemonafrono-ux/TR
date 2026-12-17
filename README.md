@@ -108,6 +108,24 @@ ICR 无法复用 Block 级输入（各层输入 $H_l$ 不同），因此 `--meth
 
 上述规范化修正改变了与历史 `TensorRing` 的实验协议，复用资产与结构并不意味着逐比特复现旧轨迹。请在本框架统一口径下运行所有对比方法，勿将新旧框架结果混并对比。
 
+### PSM 按完整异常段分组
+
+`psm-grouped` 复用 010 的两条原始序列、窗口长度 100、步长 20 和末点标签。它保留 `psm-old` 的假设，将没有人工标注的 `train.csv` 当作正常，缺失值补零。两份 CSV 交界的重复分钟只保留有标注的一份。25 维均值和标准差仅由实际训练窗口计算，再补 3 个零通道。
+
+每条序列分别留出尾部约 20% 做测试。前段按天分组，距异常不足 100 分钟的日界线不切分。固定划分种子 42，根据时长、异常窗口数和事件数选择接近前段 20% 的验证块，所有训练种子共用同一份划分。不同集合间至少隔离 100 分钟。训练、验证和测试各有 6,880、1,610、2,189 个窗口。原始区间、文件哈希和标准化统计见 `data/data_processed_v2/psm-grouped/summary.json`。
+
+该设置用于比较不同事件上的表现。训练和验证块在时间上交错，两个来源的测试段也不构成全局时间留出。历史 010 已使用过这两条原始序列。跨时间评估仍可使用 011 的 `psm-v2`。
+
+```bash
+# 仅在尚未生成数据的机器上执行
+.venv/bin/python scripts/data-v2/prepare_psm_grouped.py
+
+# 检查三任务配置和文件，不启动训练
+.venv/bin/python train.py --dry-run --device cpu --data-root data/data_processed_v2 \
+  --tasks cwru-v2 cmapss-v2 psm-grouped --output-mode numeric_expectation \
+  --method matrix_tr --compute grouped_uv --layer-routing shared_private
+```
+
 ## 常用命令示例
 
 在项目根目录下执行（以下均不会自动触发）：
@@ -233,7 +251,52 @@ BATCH="$PWD/save/010_DataV2_NoES100_EqualRel_AC_4seeds/A_TR_ranks"
 
 `A_TR_ranks/comparison.md` 自动汇总各方法的已完成种子、测试指标及相对 LoRA1 的同种子配对差值。`summary.json` 中 `expected_runs` 为 A 对比总数 20，`supplement_expected_runs` 为新增任务数 8。
 
+### 010 补充实验 · 固定 A 输出比较稀疏路由的 K 值
+
+沿用 010 的 `cwru-v2`、`cmapss-v2`、`psm-old` 及各个种子的原划分清单。以相同种子已完成的 A 模式 TR rank 4 为参考，核对全部训练和选模参数。模型改用 `--layer-routing sparse_routing`，通过 `--sparse-top-k` 设置每个任务在编码器和解码器中分别启用 TR 的层数，默认值为 8。每层的原始 T5 计算均保留。
+
+GPU 3、4、5、6 依次运行种子 42、3407、7、2025。每张卡并行比较 K=4、6、8，共 12 次训练。结果位于 `save/010_DataV2_NoES100_EqualRel_AC_4seeds/A_TR_sparse/`。每次测试完成后，`comparison.md` 自动更新同种子下与 Shared-Private TR rank 4、LoRA1、LoRA16 的配对差值。
+
+```bash
+.venv/bin/python run_batch010_sparse.py status
+.venv/bin/python run_batch010_sparse.py verify
+.venv/bin/python run_batch010_sparse.py summarize
+```
+
+### 010 补充实验 · TR rank 3 与共享 LSTM
+
+两组复用 010 对应种子的 `validation_manifest.json`，使用 `cwru-v2`、`cmapss-v2`、`psm-old` 联合训练。每组在 3～6 号卡上并行运行种子 7、42、3407、2025，固定 100 轮、关闭早停，使用 `softmax_size` 采样、批大小 64、10% 预热和峰值 0.0003 的线性学习率调度。验证集按 `equal_relative` 选模，保留 20 个检查点，训练结束后测试验证分数最好的模型。
+
+| 补充目录 | GPU 3 / 4 / 5 / 6 对应的种子 | 方法 | 可训练参数 |
+|---|---:|---|---:|
+| `A_TR_r3` | 7 / 3407 / 42 / 2025 | 复用原 010 的 T5 训练代码和 A 输出，`shared_private_grouped_uv` 只将秩从 4 调到 3 | 264,768 |
+| `A_LSTM` | 42 / 3407 / 7 / 2025 | 从头训练的两层单向 LSTM，隐藏维度 188，层间 dropout 0.1 | 454,240 |
+
+LSTM 共享编码器，对最后的隐藏状态分别接 4、26、2 维线性层。与 A 相同，寿命任务在 0、5、…、125 这 26 个候选值上使用硬标签交叉熵和期望解码。两项分类使用交叉熵和最大概率类别。LSTM 不加载 T5 和文本提示，适合与其他方法做完整模型对比。性能分析工具未完整统计 cuDNN 融合 LSTM 的运算量，合并报告省略其 GFLOPs 数据。
+
+每张卡同时运行一份 TR3 和一份 LSTM，与已有任务共享显卡。两个方法各自保留了先启动的种子 7，因此在 3 号和 5 号卡上采用不同的种子。配对以种子编号为准。启动前检查本卡可用显存，TR3 至少需要 26,000 MiB 余量，LSTM 至少需要 4,096 MiB 余量，余量不足时该卡单独等待。只有完成正式测试的种子会写入对比指标。010 目录下的 `A_comparison/` 提供 10 种方法的合并报告及更新版 `010_results.xlsx`，原 010 根目录的 Excel 保留为模板。每次任务结束后自动更新本地 `results/` 中的同名目录和去重明细。
+
+```bash
+# 查看正在运行的队列
+.venv/bin/python run_batch010_extras.py status r3
+.venv/bin/python run_batch010_extras.py status lstm
+
+# 在同一环境重新生成汇总，Excel 渲染解释器需安装 openpyxl
+PARENT="$PWD/save/010_DataV2_NoES100_EqualRel_AC_4seeds"
+export TR_EXCEL_PYTHON="$(command -v python3)"
+.venv/bin/python refresh_batch010.py "$PARENT"
+
+# 在尚未创建对应补充目录的 010 上首次准备、启动一组实验
+KIND=r3  # 或 lstm
+.venv/bin/python run_batch010_extras.py prepare "$KIND" --parent "$PARENT"
+.venv/bin/python run_batch010_extras.py run "$KIND" --parent "$PARENT"
+```
+
+`run` 使用冻结的补充训练脚本。调度器中断后可在启动命令后增加 `--resume`，接管仍在运行的进程，并重新排入失败的种子。训练进程退出后，该种子从头重跑。
+
 ## 011 组 · 三个 v2 数据集，固定 A 输出比较适配器
+
+011 的 12 个训练任务已中止，原稀疏路由队列已取消。下文保留历史实验方案。稀疏路由的正式对比见 010 补充实验。
 
 011 沿用 010 的 A 模式和四个种子，只替换 PSM 数据。使用冻结 T5 原生输出头，C-MAPSS 沿用 26 个数字 token 的概率期望，CWRU 与 PSM 仍按生成分类。每个种子运行 TR rank 4（`shared_private_grouped_uv`）、LoRA1、LoRA16。每次训练 100 轮，无早停，保留 20 个检查点，按三个验证任务的 `equal_relative` 得分选模。三任务仍按 `softmax_size` 采样，每轮步数随训练样本量调整。
 
@@ -277,3 +340,68 @@ EXTRA="$PWD/save/011_AllV2_NoES100_EqualRel_A_4seeds/A_TR_sparse"
 .venv/bin/python run_batch011_sparse.py verify
 .venv/bin/python run_batch011_sparse.py status
 ```
+
+## 012 组 · 010 的 A 输出与 TEP 监督故障检测
+
+[Rieth 等人的 Harvard Dataverse 数据](https://doi.org/10.7910/DVN/6C3JR1)包含官方 Training 和 Testing 的正常与故障轨迹。四份 RData 和官方元数据保存在 `data/raw/tep_raw/`。下载脚本按文件核对发布方的大小与 MD5，并记录 SHA-256。处理脚本只读取这四份经校验的 RDX2 文件，逐列提取窗口。
+
+- 任务顺序沿用 010。保留 `cwru-v2` 和 `cmapss-v2`，第三项改成 `tep`。CWRU 和 TEP 通过冻结的 T5 语言头生成类别，TEP 输出 0 代表正常，1 代表故障。C-MAPSS 仍在 26 个数值 token 上做期望解码。
+- 用固定种子 42 将官方 Training 的 500 个 simulationRun 编号划成 400 个训练组和 100 个验证组。同号的正常与所有故障仿真只进同一组。官方 Testing 独立生成，编号会复用。四个训练种子共用同一套 TEP 窗口。
+- 每 3 分钟采样一次。训练和验证只取第 21～500 点，每个编号有 16 个互不重叠的 30 步时段。测试对每个编号从第 161～560、561～960 点各随机取一个 30 步时段。每个时段各取一个正常窗与一个相同编号、相同时段的故障窗。每 20 个编号轮换分配故障，保持 20 种故障等量。正常与故障独立送入模型，编号、时间、故障类型均不作为特征。
+- 用训练窗口内的 52 个过程变量拟合逐列标准化及 PCA，保留 28 维，不做白化。训练、验证、测试分别有 12,800、3,200、2,000 个窗口。三者正负各半，每个故障分别有 320、80、50 个窗口。这个均衡子集评估已知故障注入后的窗口级检出能力，无法反映现场异常发生率、未知故障或检测延迟。
+- `data/data_processed_v2/tep/` 中训练文件先放训练窗再放验证窗。测试文件独立。`windows.csv` 中 index 为对应 NPY 文件的零基下标，start 和 end 为从 1 开始且含两端的原始采样点。`transform.npz` 保存 PCA 和归一化参数。`summary.json` 保存分组、计数、文件校验值及重叠检查。
+- CPU 预检只读训练与验证数组。正式训练每个种子的三个方法使用相同划分、T5-base、学习率、批量大小、采样规则、100 轮无早停和 equal_relative 选模。TEP 使用正类 F1。测试后额外汇总 20 种故障的召回率和正常窗口误报率。
+
+首次构建时可运行以下命令，已有的数据或实验目录会受到覆盖保护。
+
+```bash
+.venv/bin/python -B scripts/data-v2/download_tep.py
+OPENBLAS_NUM_THREADS=1 .venv/bin/python -B scripts/data-v2/prepare_tep.py
+.venv/bin/python -B scripts/data-v2/check_tep_cpu.py
+.venv/bin/python -B run_batch012_tep.py prepare
+```
+
+012 的队列按 GPU 3、4、5、6 依次绑定种子 42、3407、7、2025。每张卡在本卡 010 的 K=4、6、8 全部结束后独立接续，在显存允许时并行 Shared-Private TR rank 4、LoRA1、LoRA16。每次增加任务检查至少 26,000 MiB 可用显存，间隔至少 25 秒。出现显存不足时，调度器降低该卡并发并重试一次。日志、划分清单和自动生成的对比表均在 `save/012_TEP_NoES100_EqualRel_A_4seeds/`。
+
+```bash
+.venv/bin/python -B run_batch012_tep.py verify
+.venv/bin/python -B run_batch012_tep.py status
+.venv/bin/python -B run_batch012_tep.py summarize
+```
+
+### 012 延长组
+
+原 012 的三个方法、四个种子共 12 个任务分别接续。每个任务完成 100 轮训练和最终测试后，调度器在同一块 GPU 上启动对应的 50 轮续训。切换时不停止同卡的其他训练，也不等整组结束。每秒检查一次本地完成标记，派发前复查 GPU 编号、UUID 和显存，沿用每卡最多三个 012 任务、26,000 MiB 可用显存和 25 秒启动间隔。
+
+原实验只保留验证集最好的 20 个检查点。续训加载原最终测试所用的验证集最佳权重，校验原始配置、划分、T5 指纹及权重文件摘要。重新建立 AdamW，学习率从 `3e-5` 按步线性降到 0，无预热、无早停。延长组的训练和验证轮次单独记为 1 至 50，采样器使用第 101 至 150 轮的顺序。只在新增的 50 轮中按原验证标准选模，记录独立的测试结果。
+
+所有续训文件写入 `save/012_TEP_Extend50_EqualRel_A_4seeds/`。每次训练的 `initialization.json` 记录原始目录、检查点和 SHA-256。`per_seed.csv` 和 `comparison.md` 汇总续训结果，`source_deltas.csv` 逐种子记录续训减原始的测试差值。
+
+```bash
+# 首次准备和启动。运行中的队列只需查询状态。
+.venv/bin/python -B run_batch012_extend.py prepare
+.venv/bin/python -B run_batch012_extend.py verify
+batch="$PWD/save/012_TEP_Extend50_EqualRel_A_4seeds"
+.venv/bin/python -Bu "$batch/runtime/run_batch012_extend.py" run --batch "$batch"
+.venv/bin/python -B run_batch012_extend.py status
+```
+
+## 013 组 · CWRU-v2、C-MAPSS-full 与 TEP
+
+使用 006 的 `cmapss-full`（FD001 至 FD004、30 周期窗口、步长 1、上限 125），保留 012 的 `cwru-v2`、`tep`。准备脚本在 `data/013_full_tep/` 创建三个原始目录的软链接，逐种子校验 006 的发动机分组、训练归一化与数据文件，以及 012 的另外两项划分和 C-MAPSS 测试集哈希。
+
+四个种子均比较 Shared-Private TR4（ffn_cross、grouped_uv）、LoRA1 和 LoRA16。沿用 012 的 A 输出，寿命训练标签包含 0 至 125 的整数，交叉熵目标取最近的 26 个候选值之一（0、5、…、125），期望解码，验证和测试保留原始标签。沿用 softmax_size，按训练集大小重新计算采样概率和每轮步数，各任务抽样训练。
+
+连续训练 150 轮，无早停，学习率 3e-4，按 150 轮总步数的 10% 预热后线性衰减到 0。第 100 轮先把前 100 轮验证最佳检查点复制到单次运行的 `at_100/` 并测试，再恢复当前权重和随机状态继续训练。第 150 轮从前 150 轮内选模并测试。两次都只按 equal_relative 验证分数选择，分数相同取更早一轮。第 100 轮的学习率仍大于 0。
+
+```bash
+# 仅首次准备时执行 prepare
+.venv/bin/python -B run_batch013_full.py prepare
+.venv/bin/python -B run_batch013_full.py verify
+batch="$PWD/save/013_FullCMAPSS_TEP_NoES150_EqualRel_A_4seeds"
+.venv/bin/python -Bu "$batch/runtime/run_batch013_full.py" run --batch "$batch"
+# 在其他终端查询
+.venv/bin/python -B run_batch013_full.py status
+```
+
+调度器发现一张空闲卡就绑定一个种子，最多四卡。初次派发要求无计算进程、显存占用至多 1,024 MiB、可用至少 90,000 MiB、利用率至多 5%。每卡三个方法并行，启动间隔至少 25 秒，追加时检查同卡进程和至少 26,000 MiB 空闲显存。OOM 后降低并发重试一次。批次下的 `at_100/`、`at_150/` 独立汇总两次测试，`comparison.md` 和 `paired_deltas.csv` 按方法及种子比较前后指标。

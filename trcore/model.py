@@ -1,4 +1,4 @@
-"""Time-series embeddings with T5 generation, numeric token expectation or hybrid output."""
+"""Time series models for T5 adaptation and the Batch 010 LSTM baseline."""
 
 import importlib.metadata
 from pathlib import Path
@@ -47,7 +47,39 @@ def dependency_info():
     return libraries
 
 
-class TimeSeriesModel(nn.Module):
+def numeric_rul_output(logits, targets, values):
+    # Only the CE target is discretized. Predictions and metric targets stay continuous.
+    predictions = (logits.softmax(dim=-1) * values).sum(dim=-1)
+    nearest = (targets[:, None] - values).abs().argmin(dim=-1)
+    return {"loss": F.cross_entropy(logits, nearest), "predictions": predictions}
+
+
+class TrainableModel(nn.Module):
+    """Report and restore the trainable part of a model, including all baseline weights."""
+
+    def parameter_report(self):
+        trainable = {name: {"shape": list(p.shape), "count": p.numel()}
+                     for name, p in self.named_parameters() if p.requires_grad}
+        return {"total": sum(p.numel() for p in self.parameters()),
+                "trainable": sum(v["count"] for v in trainable.values()),
+                "trainable_tensors": trainable}
+
+    def trainable_state(self):
+        return {name: p.detach().cpu().clone() for name, p in self.named_parameters() if p.requires_grad}
+
+    def load_trainable_state(self, state):
+        parameters = {name: p for name, p in self.named_parameters() if p.requires_grad}
+        if parameters.keys() != state.keys():
+            raise ValueError("Checkpoint trainable parameter names differ from model configuration")
+        for name, p in parameters.items():
+            if p.shape != state[name].shape:
+                raise ValueError(f"Checkpoint shape mismatch: {name}")
+        with torch.no_grad():
+            for name, p in parameters.items():
+                p.copy_(state[name])
+
+
+class TimeSeriesModel(TrainableModel):
     def __init__(self, backbone, config, input_dim, numeric_token_ids=None):
         super().__init__()
         self.settings = config.validate()
@@ -100,10 +132,7 @@ class TimeSeriesModel(nn.Module):
         output = self.backbone(inputs_embeds=embeddings, attention_mask=mask,
                                decoder_input_ids=query, use_cache=False, return_dict=True)
         logits = output.logits[:, 0].index_select(-1, self.numeric_token_ids)
-        predictions = (logits.softmax(dim=-1) * self.numeric_values).sum(dim=-1)
-        # Only the CE target is discretized. Predictions and metric targets stay continuous.
-        nearest = (targets[:, None] - self.numeric_values).abs().argmin(dim=-1)
-        return {"loss": F.cross_entropy(logits, nearest), "predictions": predictions}
+        return numeric_rul_output(logits, targets, self.numeric_values)
 
     def forward(self, batch):
         context = self._regime_context(batch)
@@ -140,29 +169,42 @@ class TimeSeriesModel(nn.Module):
             return self.backbone.generate(inputs_embeds=embeddings, attention_mask=mask,
                                           max_length=10, num_beams=1, do_sample=False, use_cache=True)
 
-    def parameter_report(self):
-        trainable = {name: {"shape": list(p.shape), "count": p.numel()}
-                     for name, p in self.named_parameters() if p.requires_grad}
-        return {"total": sum(p.numel() for p in self.parameters()),
-                "trainable": sum(v["count"] for v in trainable.values()),
-                "trainable_tensors": trainable}
 
-    def trainable_state(self):
-        return {name: p.detach().cpu().clone() for name, p in self.named_parameters() if p.requires_grad}
+class SharedLSTM(TrainableModel):
+    """Batch 010 baseline sharing an LSTM encoder across the three datasets."""
 
-    def load_trainable_state(self, state):
-        parameters = {name: p for name, p in self.named_parameters() if p.requires_grad}
-        if parameters.keys() != state.keys():
-            raise ValueError("Checkpoint trainable parameter names differ from model configuration")
-        for name, p in parameters.items():
-            if p.shape != state[name].shape:
-                raise ValueError(f"Checkpoint shape mismatch: {name}")
-        with torch.no_grad():
-            for name, p in parameters.items():
-                p.copy_(state[name])
+    def __init__(self, config, input_dim):
+        super().__init__()
+        self.settings = config.validate()
+        # At input width 28 the 454,240 trainable parameters closely match TR4 (452,928).
+        self.encoder = nn.LSTM(input_dim, 188, num_layers=2, batch_first=True,
+                               dropout=config.adapter_dropout)
+        outputs = {"cwru-v2": 4, "cmapss-v2": len(NUMERIC_RUL_VALUES), "psm-old": 2}
+        self.heads = nn.ModuleDict({task: nn.Linear(self.encoder.hidden_size, width)
+                                    for task, width in outputs.items()})
+        self.register_buffer("numeric_values", torch.tensor(NUMERIC_RUL_VALUES, dtype=torch.float32),
+                             persistent=False)
+        self.adapter_report = {
+            "site_count": 0, "architecture": "shared_lstm", "pretrained": False,
+            "input_size": input_dim, "hidden_size": self.encoder.hidden_size,
+            "num_layers": self.encoder.num_layers, "bidirectional": self.encoder.bidirectional,
+            "dropout": self.encoder.dropout, "pooling": "last_hidden", "linear_heads": outputs,
+            "classification": "cross_entropy_argmax", "rul": "cross_entropy_expectation",
+            "numeric_rul_values": list(NUMERIC_RUL_VALUES),
+        }
+
+    def forward(self, batch):
+        task, targets = batch["task"], batch["targets"]
+        _, (hidden, _) = self.encoder(batch["series"])
+        logits = self.heads[task](hidden[-1])
+        if task == "cmapss-v2":
+            return numeric_rul_output(logits, targets, self.numeric_values)
+        return {"loss": F.cross_entropy(logits, targets.long()), "predictions": logits.argmax(dim=-1)}
 
 
 def load_model(config, input_dim):
+    if config.method == "lstm":
+        return SharedLSTM(config, input_dim), None
     dependency_info()
     backbone = T5ForConditionalGeneration.from_pretrained(config.model_path, local_files_only=True,
                                                          torch_dtype=torch.float32)

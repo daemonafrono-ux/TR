@@ -57,7 +57,8 @@ def check_config(cfg, ref, batch, seed):
                  keep_checkpoints=20, split_manifest=str(batch.parent / f"seed{seed}/validation_manifest.json"))
     if any(ref.get(key) != value for key, value in fixed.items()):
         raise ValueError(f"Unexpected 011 reference for seed {seed}")
-    expected = dict(ref, name=METHOD, layer_routing="sparse_routing", save_root=str(batch / f"seed{seed}"))
+    expected = dict(ref, name=METHOD, layer_routing="sparse_routing", sparse_top_k=ROUTING["top_k_per_stack"],
+                    save_root=str(batch / f"seed{seed}"))
     if cfg != expected:
         diff = sorted(k for k in cfg.keys() | expected.keys() if cfg.get(k) != expected.get(k))
         raise ValueError(f"Protocol drift for seed {seed}: {diff}")

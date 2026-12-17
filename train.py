@@ -17,7 +17,8 @@ def main():
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
     if dry_run:
         print(json.dumps(config.to_dict(), indent=2))
-        missing = [str(path) for path in [Path(config.model_path) / "config.json"] +
+        model_files = [] if config.method == "lstm" else [Path(config.model_path) / "config.json"]
+        missing = [str(path) for path in model_files +
                    [Path(config.data_root) / task / name for task in config.tasks
                     for name in ("x_train.npy", "y_train.npy", "x_test.npy", "y_test.npy")]
                    if not path.is_file()]

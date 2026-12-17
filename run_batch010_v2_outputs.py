@@ -325,7 +325,7 @@ def live_job(batch, pid):
         return False
 
 
-def schedule(batch, plan, resume=False, *, dispatch=dispatchable, report=summarize):
+def schedule(batch, plan, resume=False, *, dispatch=dispatchable, report=summarize, wait=None):
     states = {seed: read(batch / f"seed{seed}/queue_status.json") for seed in plan["seeds"]}
     children, last_launch, streaks = {}, {}, {}
     for seed, st in states.items():
@@ -390,7 +390,10 @@ def schedule(batch, plan, resume=False, *, dispatch=dispatchable, report=summari
             print(f"{now()} waiting={waiting} active={active} {usage}", flush=True)
             next_log = t + 300
         if waiting or active:
-            time.sleep(policy["poll_seconds"])
+            if wait is None:
+                time.sleep(policy["poll_seconds"])
+            else:
+                wait(states, plan, policy["poll_seconds"])
 
     result = report(batch)
     status = "completed" if result["complete"] else "completed_with_failures"

@@ -15,6 +15,7 @@ from .config import CMAPSS_TASKS, PSM_TASKS, ROOT
 PROMPTS = {
     "cwru": "Diagnose the fault based on the vibration signal: ",
     "psm": "Detect anomaly in the server metrics: ",
+    "tep": "Detect a fault in the chemical process from sensor and control readings: ",
     "cmapss": "Predict the remaining useful life of the turbofan engine from sensor readings: ",
     "xjtu-sy": "Predict the remaining useful life based on the vibration signal: ",
 }
@@ -22,7 +23,7 @@ PROMPTS.update({"cwru-12k-4": PROMPTS["cwru"], "cmapss-full": PROMPTS["cmapss"],
                 "cwru-v2": PROMPTS["cwru"], "cmapss-v2": PROMPTS["cmapss"]})
 PROMPTS.update(dict.fromkeys(PSM_TASKS, PROMPTS["psm"]))
 RUL_SCALES = {"cmapss": 125.0, "cmapss-full": 125.0, "cmapss-v2": 125.0, "xjtu-sy": 100.0}
-CLASSIFICATION_TASKS = {"cwru", "cwru-12k-4", "cwru-v2", *PSM_TASKS}
+CLASSIFICATION_TASKS = {"cwru", "cwru-12k-4", "cwru-v2", "tep", *PSM_TASKS}
 CMAPSS_SUBSETS = ("FD001", "FD002", "FD003", "FD004")
 NPY_FILES = ("x_train.npy", "y_train.npy", "x_test.npy", "y_test.npy")
 
@@ -259,18 +260,101 @@ def psm_v2_split(folder, labels):
     return list(range(train)), list(range(train, train + val)), extra
 
 
+def psm_grouped_split(folder, labels, test_labels, source_sha256):
+    """Keep the prepared event groups intact across all training seeds."""
+    path = folder / "summary.json"
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    if (metadata.get("dataset") != "PSM GROUPED" or metadata.get("window_size") != 100
+            or metadata.get("stride") != 20 or metadata.get("window_label_rule") != "last timestep"):
+        raise ValueError("Unexpected psm-grouped preparation")
+    audit = metadata.get("audit", {})
+    required = {"shared_timestamps": 0, "shared_events": 0, "scaler_fit": "train_windows_only"}
+    if (not isinstance(audit, dict) or any(audit.get(k) != v for k, v in required.items())
+            or metadata.get("scaler", {}).get("fit") != required["scaler_fit"]):
+        raise ValueError("psm-grouped requires disjoint timestamps and events and a training-only scaler")
+    if metadata.get("array_sha256") != source_sha256:
+        raise ValueError("psm-grouped array hashes differ from the audited preparation")
+
+    names = ("train", "validation", "test")
+    counts = [metadata.get(f"{name}_windows") for name in names]
+    if any(type(n) is not int or n <= 0 for n in counts):
+        raise ValueError("Invalid psm-grouped split counts")
+    train, val, test = counts
+    if len(labels) != train + val or test_labels.shape != (test,):
+        raise ValueError("psm-grouped label counts differ from the prepared splits")
+    for source, size in (("train", train + val), ("test", test)):
+        if np.load(folder / f"x_{source}.npy", mmap_mode="r").shape != (size, 100, 28):
+            raise ValueError(f"Invalid psm-grouped {source} window shape")
+    spans = []
+    for name, y in zip(names, (labels[:train], labels[train:], test_labels)):
+        stats = metadata.get("splits", {}).get(name, {})
+        if (stats.get("windows") != len(y) or stats.get("positive") != int(np.count_nonzero(y == 1))
+                or not np.array_equal(np.unique(y), [0, 1])):
+            raise ValueError(f"Invalid psm-grouped {name} labels or split statistics")
+        intervals = stats.get("spans", [])
+        if (any(a < 0 or a % 20 or b - a < 100 for a, b in intervals)
+                or sum(1 + (b - a - 100) // 20 for a, b in intervals) != len(y)):
+            raise ValueError(f"Invalid psm-grouped {name} time spans")
+        spans.extend(intervals)
+    spans.sort()
+    if audit.get("guard_minutes") != 100 or any(a - b < 100 for (_, b), (a, _) in zip(spans, spans[1:])):
+        raise ValueError("psm-grouped spans overlap or lack the 100-minute guard")
+    extra = {"strategy": "fixed_event_group_holdout", "window_size": 100, "stride": 20,
+             "summary_sha256": digest(path), "audit": audit}
+    return list(range(train)), list(range(train, train + val)), extra
+
+
+def tep_split(folder, labels, test_labels, source_sha256, ratio):
+    """Keep simulation groups and the preprocessing fit fixed for all four optimization seeds."""
+    path = folder / "summary.json"
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    audit = meta["audit"]
+    if (ratio != 0.2 or meta["dataset"] != "TEP Rieth 2017" or meta["window_size"] != 30
+            or audit["fit"] != "training_windows_only" or audit["shared_training_validation_runs"] != 0
+            or audit["cross_split_duplicate_windows"] != 0 or meta["array_sha256"] != source_sha256
+            or meta["windows_sha256"] != digest(folder / "windows.csv")
+            or meta["transform_sha256"] != digest(folder / "transform.npz")):
+        raise ValueError("Invalid TEP split, feature transform or file hashes")
+    names = ("train", "validation", "test")
+    stats = meta["splits"]
+    train, val, test = [stats[name]["windows"] for name in names]
+    train_ids, val_ids = (set(stats[name]["simulation_runs"]) for name in names[:2])
+    if (len(train_ids) != 400 or len(val_ids) != 100 or train_ids & val_ids
+            or train_ids | val_ids != set(range(1, 501))
+            or labels.shape != (train + val,) or test_labels.shape != (test,)):
+        raise ValueError("Unexpected TEP run groups or label counts")
+    for name, y in zip(names, (labels[:train], labels[train:], test_labels)):
+        s = stats[name]
+        if (not np.array_equal(np.unique(y), [0, 1]) or int(y.sum()) != s["positive"]
+                or 2 * s["positive"] != len(y) or s["fault_counts"] != {str(k): len(y)//40 for k in range(1, 21)}):
+            raise ValueError(f"TEP binary labels or fault counts changed for {name}")
+    for source, count in (("train", train + val), ("test", test)):
+        if np.load(folder / f"x_{source}.npy", mmap_mode="r").shape != (count, 30, 28):
+            raise ValueError("TEP requires [N, 30, 28] windows")
+    extra = dict(strategy="fixed_tep_simulation_run_holdout", window_size=30, summary_sha256=digest(path),
+                 windows_sha256=meta["windows_sha256"], transform_sha256=meta["transform_sha256"],
+                 train_run_ids=sorted(train_ids), validation_run_ids=sorted(val_ids), audit=audit)
+    return list(range(train)), list(range(train, train + val)), extra
+
+
 def build_manifest(root, tasks, ratio, seed):
     root = Path(root)
     entries = {}
     for task in tasks:
         folder = root / task
         labels = np.load(folder / "y_train.npy").reshape(-1)
+        test_labels = np.load(folder / "y_test.npy", mmap_mode="r")
+        source_sha256 = {name: digest(folder / name) for name in NPY_FILES}
         if task in {"cmapss", "cmapss-full", "cmapss-v2"}:
             train, val, extra = engine_split(folder, labels, ratio, seed)
         elif task == "cwru-v2":
             train, val, extra = cwru_v2_split(folder, labels, ratio, seed)
         elif task == "psm-v2":
             train, val, extra = psm_v2_split(folder, labels)
+        elif task == "psm-grouped":
+            train, val, extra = psm_grouped_split(folder, labels, test_labels, source_sha256)
+        elif task == "tep":
+            train, val, extra = tep_split(folder, labels, test_labels, source_sha256, ratio)
         else:
             if task in CLASSIFICATION_TASKS:
                 strata = labels
@@ -284,11 +368,10 @@ def build_manifest(root, tasks, ratio, seed):
         entries[task] = {
             "source_size": len(labels), "train_indices": train, "validation_indices": val,
             "train_size": len(train), "validation_size": len(val),
-            "test_size": len(np.load(folder / "y_test.npy", mmap_mode="r")),
-            "source_sha256": {name: digest(folder / name) for name in NPY_FILES}, **extra,
+            "test_size": len(test_labels), "source_sha256": source_sha256, **extra,
         }
     limitations = []
-    if (set(tasks) & {"cwru", "psm", "psm-old"}) or (not set(tasks) & {"cwru-12k-4", "cwru-v2", "psm-v2"}):
+    if (set(tasks) & {"cwru", "psm", "psm-old"}) or (not set(tasks) & {"cwru-12k-4", "cwru-v2", "psm-v2", "psm-grouped", "tep"}):
         limitations.append("CWRU/PSM lack source-recording IDs and original scaler provenance; window-level holdout cannot certify absence of pre-existing leakage.")
     if "cwru-12k-4" in tasks:
         limitations.append("CWRU-12k-4 train/test are chronological with a guard gap; validation is a stratified window holdout within the training pool, whose scaler includes validation windows. Recording identity is shared across splits.")
@@ -300,6 +383,17 @@ def build_manifest(root, tasks, ratio, seed):
                        "Evaluate only after validation checkpoint selection.")
         limitations.append("PSM-v2 uses the labeled test.csv series for a supervised 60/20/20 temporal split. "
                            "The held-out final 20% is evaluated every 10 minutes.")
+    if "psm-grouped" in tasks:
+        test_policy = ("PSM-grouped holds out approximately the last 20% of each source stream. "
+                       "Evaluate only after validation checkpoint selection.")
+        limitations.append("PSM-grouped treats unlabeled train.csv as normal. Training and validation use "
+                           "fixed blocks within the two prefixes. There is no global chronological split. "
+                           "Earlier experiments used both source streams.")
+    if "tep" in tasks:
+        test_policy = ("TEP uses a fixed balanced subset of official Testing runs. "
+                       "Evaluate only after validation checkpoint selection.")
+        limitations.append("TEP measures supervised detection of known simulated faults after injection. "
+                           "The matched subset does not estimate natural fault prevalence or detection latency.")
     return {"version": 1, "mode": "train_holdout", "seed": seed, "validation_ratio": ratio,
             "data_root": str(root.resolve()), "tasks": entries,
             "test_policy": test_policy,
@@ -311,7 +405,7 @@ def validate_manifest(manifest, expected):
         raise ValueError("Manifest must use train_holdout with the requested split seed")
     if manifest.get("validation_ratio") != expected["validation_ratio"]:
         raise ValueError("Manifest validation ratio differs from requested ratio")
-    if set(expected["tasks"]) & {"cmapss-full", "cmapss-v2", "psm-v2"}:
+    if set(expected["tasks"]) & {"cmapss-full", "cmapss-v2", "psm-v2", "psm-grouped", "tep"}:
         for key in ("version", "data_root", "test_policy", "limitations"):
             if manifest.get(key) != expected[key]:
                 raise ValueError(f"Manifest mismatch: {key}")
@@ -326,6 +420,10 @@ def validate_manifest(manifest, expected):
             raise ValueError(f"Manifest mismatch for {task}/strategy")
         if task == "psm-v2" and entry != fresh:
             raise ValueError("PSM-v2 manifest mismatch for prepared time split")
+        if task == "psm-grouped" and entry != fresh:
+            raise ValueError("psm-grouped manifest mismatch for prepared event groups")
+        if task == "tep" and entry != fresh:
+            raise ValueError("TEP manifest mismatch for prepared simulation runs")
         if task == "cwru-v2":
             for key in ("train_loads_hp", "test_loads_hp", "dropped_overlap_windows", "train_val_sample_overlap", "normal_val_blocks"):
                 if entry.get(key) != fresh[key]:
@@ -450,6 +548,8 @@ class TaskBatchSampler(Sampler):
 class Collator:
     def __init__(self, tokenizer, config):
         self.tokenizer, self.config = tokenizer, config
+        if config.method == "lstm":
+            return
         self.prompts = {task: tokenizer(PROMPTS[task], padding="max_length", max_length=config.prompt_length,
                                        truncation=True, return_tensors="pt") for task in config.tasks}
 
@@ -458,12 +558,14 @@ class Collator:
         if len(tasks) != 1:
             raise ValueError("A batch must contain exactly one task")
         task = tasks.pop()
-        prompt = self.prompts[task]
         targets = torch.tensor([row["target"] for row in rows], dtype=torch.float32)
         batch = {"task": task, "series": torch.from_numpy(np.stack([row["series"] for row in rows])),
-                 "input_ids": prompt["input_ids"].repeat(len(rows), 1),
-                 "attention_mask": prompt["attention_mask"].repeat(len(rows), 1),
                  "targets": targets, "indices": [row["index"] for row in rows]}
+        if self.config.method == "lstm":
+            return batch
+        prompt = self.prompts[task]
+        batch["input_ids"] = prompt["input_ids"].repeat(len(rows), 1)
+        batch["attention_mask"] = prompt["attention_mask"].repeat(len(rows), 1)
         mode = self.config.output_mode
         if (mode == "hybrid" and task in RUL_SCALES) or (mode == "numeric_expectation" and task in CMAPSS_TASKS):
             return batch

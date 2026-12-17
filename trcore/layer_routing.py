@@ -19,14 +19,15 @@ class SparseSlices(NamedTuple):
 
 
 class SparseBlockRouter(nn.Module):
-    """One task-specific hard top-8 per stack, shared by all projections in a block."""
+    """Task-specific hard top-K per stack, shared by all projections in a block."""
 
     top_k = 8
 
-    def __init__(self, tasks, depth, seed, temperature, layouts):
+    def __init__(self, tasks, depth, seed, temperature, layouts, *, top_k=8):
         super().__init__()
-        if depth < self.top_k:
-            raise ValueError("sparse_routing requires at least eight blocks in each stack")
+        if type(top_k) is not int or not 1 <= top_k <= depth:
+            raise ValueError(f"sparse_routing requires 1 <= top_k <= {depth} per stack")
+        self.top_k = top_k
         self.depth = depth
         self.temperature = temperature
         # A layout enumerates consecutive depth-sized stacks in one TR group.
