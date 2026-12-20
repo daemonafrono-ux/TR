@@ -274,7 +274,7 @@ GPU 3、4、5、6 依次运行种子 42、3407、7、2025。每张卡并行比�
 
 LSTM 共享编码器，对最后的隐藏状态分别接 4、26、2 维线性层。与 A 相同，寿命任务在 0、5、…、125 这 26 个候选值上使用硬标签交叉熵和期望解码。两项分类使用交叉熵和最大概率类别。LSTM 不加载 T5 和文本提示，适合与其他方法做完整模型对比。性能分析工具未完整统计 cuDNN 融合 LSTM 的运算量，合并报告省略其 GFLOPs 数据。
 
-每张卡同时运行一份 TR3 和一份 LSTM，与已有任务共享显卡。两个方法各自保留了先启动的种子 7，因此在 3 号和 5 号卡上采用不同的种子。配对以种子编号为准。启动前检查本卡可用显存，TR3 至少需要 26,000 MiB 余量，LSTM 至少需要 4,096 MiB 余量，余量不足时该卡单独等待。只有完成正式测试的种子会写入对比指标。010 目录下的 `A_comparison/` 提供 10 种方法的合并报告及更新版 `010_results.xlsx`，原 010 根目录的 Excel 保留为模板。每次任务结束后自动更新本地 `results/` 中的同名目录和去重明细。
+每张卡同时运行一份 TR3 和一份 LSTM，与已有任务共享显卡。两个方法各自保留了先启动的种子 7，因此在 3 号和 5 号卡上采用不同的种子。配对以种子编号为准。启动前检查本卡可用显存，TR3 至少需要 26,000 MiB 余量，LSTM 至少需要 4,096 MiB 余量，余量不足时该卡单独等待。只有完成正式测试的种子会写入对比指标。010 目录下的 `A_comparison/` 提供合并报告及更新版 `010_results.xlsx`，原 010 根目录的 Excel 保留为模板。每次任务结束后自动更新本地 `results/` 中的同名目录和去重明细。
 
 ```bash
 # 查看正在运行的队列
@@ -293,6 +293,22 @@ KIND=r3  # 或 lstm
 ```
 
 `run` 使用冻结的补充训练脚本。调度器中断后可在启动命令后增加 `--resume`，接管仍在运行的进程，并重新排入失败的种子。训练进程退出后，该种子从头重跑。
+
+### 010 补充实验 · Shared-Private TR4 消融
+
+`A_TR_shared_only/` 中的 `A__ffn_cross_grouped_uv` 沿用 010 A 的冻结训练代码、T5 权重、四个种子的划分和 100 轮训练协议。以 `A__shared_private_grouped_uv` 为基准，仅将 `--layer-routing` 从 `shared_private` 改为 `none`。保留 `matrix_tr`、`ffn_cross`、`grouped_uv` 和秩 4，关闭 `task_layer_cores`。移除任务私有增量和门控后，可训练参数从 452,928 降至 443,136。比较时按相同种子计算纯共享 TR4 减去 Shared-Private TR4 的测试指标差值。
+
+GPU 3、4、5、6 分别绑定种子 7、2025、3407、42。调度器优先按 GPU 6、4、3、5 的顺序启动，每次间隔至少 25 秒，每张卡连续两次检测到可用显存至少 26,000 MiB 才能派发。每个新增训练进程的 PyTorch 显存分配上限为该卡可见显存的 23.5%。多任务共享显卡时，耗时会受其他进程影响。
+
+```bash
+# 已创建队列时只需查看状态
+.venv/bin/python -B run_batch010_extras.py status shared_only
+
+# 仅在未创建 A_TR_shared_only 的 010 归档上首次准备并启动
+PARENT="$PWD/save/010_DataV2_NoES100_EqualRel_AC_4seeds"
+.venv/bin/python -B run_batch010_extras.py prepare shared_only --parent "$PARENT"
+.venv/bin/python -Bu "$PARENT/A_TR_shared_only/runtime/run_batch010_extras.py" run shared_only --parent "$PARENT"
+```
 
 ## 011 组 · 三个 v2 数据集，固定 A 输出比较适配器
 

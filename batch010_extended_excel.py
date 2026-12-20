@@ -17,9 +17,11 @@ from openpyxl import load_workbook
 
 
 SEEDS = (7, 42, 3407, 2025)
+SHARED_ONLY = "ffn_cross_grouped_uv"
 NAMES = {
     "lora16": "LoRA16", "lora1": "LoRA1",
     "shared_private_grouped_uv": "Shared-Private r4",
+    SHARED_ONLY: "纯共享 TR4",
     **{f"shared_private_grouped_uv_r{r}": f"Shared-Private r{r}" for r in (3, 2, 1)},
     **{f"sparse_routing_grouped_uv_k{k}": f"Sparse K{k}" for k in (4, 6, 8)},
     "lstm": "LSTM",
@@ -61,10 +63,11 @@ def read_results(parent):
         if entry["split"] == "test":
             start, end = entry["output_range"]
             sections[start:end] = [entry["section"]] * (end - start)
-    results = {name: {} for name in NAMES}
+    methods = read_json(parent / "A_comparison/summary.json")["methods"]
+    results = {name: {} for name in NAMES if f"A__{name}" in methods}
     for row in read_rows(parent / "A_comparison/per_seed.csv"):
         name, seed = row["method"].removeprefix("A__"), int(row["seed"])
-        if row["method"] != "A__" + name or name not in NAMES or seed not in SEEDS or seed in results[name]:
+        if row["method"] != "A__" + name or name not in results or seed not in SEEDS or seed in results[name]:
             raise ValueError(f"Unexpected or repeated run {row['method']} seed {seed}")
         path = Path(row["run_dir"])
         summary = read_json(path / "experiment_summary.json")
@@ -174,16 +177,19 @@ def paired(a, b, runs):
 def write_pairs(layout, runs):
     layout.sheet["A1"] = "Batch 010    同种子配对差值（与 LoRA 基线比较）"
     layout.sheet["L2"] = "逐种子 ΔRMSE（按 B 列顺序）"
-    others = list(NAMES)[2:]
+    others = [name for name in runs if name not in ("lora1", "lora16")]
     pairs = [(a, b) for b in ("lora1", "lora16") for a in others] + [("lora16", "lora1")]
     for r, (a, b) in enumerate(pairs, 3):
         layout.row(r, 4-r%2, paired(a, b, runs))
-    layout.band(22, 18, "Batch 010    TR 各方法及 LSTM 基线之间的配对差值")
-    layout.row(23, 19, [c.value for c in layout.sheet[2]])
-    for r, (b, a) in enumerate(combinations(others, 2), 24):
+    section = 5 + len(pairs)
+    layout.band(section, 18, "Batch 010    TR 各方法及 LSTM 基线之间的配对差值")
+    layout.row(section + 1, 19, [c.value for c in layout.sheet[2]])
+    other_pairs = list(combinations(others, 2))
+    for r, (b, a) in enumerate(other_pairs, section + 2):
         layout.row(r, 4-r%2, paired(a, b, runs))
-    layout.band(53, 36, "差值为左侧方法减右侧方法，只纳入两侧均已完成的种子。F1 和 Δm% 越高越好，RMSE 与 MAE 越低越好。持平不计胜。")
-    layout.band(54, 37, "Δm% 以右侧方法为基线，括号中为胜出种子数。Sparse 的 K 表示编码器和解码器各自启用 TR 的层数。")
+    note = section + 3 + len(other_pairs)
+    layout.band(note, 36, "差值为左侧方法减右侧方法，只纳入两侧均已完成的种子。F1 和 Δm% 越高越好，RMSE 与 MAE 越低越好。持平不计胜。")
+    layout.band(note + 1, 37, "Δm% 以右侧方法为基线，括号中为胜出种子数。Sparse 的 K 表示编码器和解码器各自启用 TR 的层数。")
 
 
 def populate(book, runs):
@@ -192,16 +198,19 @@ def populate(book, runs):
     old_notes = [summary[f"A{i}"].value for i in (14, 16)]
     main, nums, records, groups, diffs = [Layout(s) for s in book]
     count = sum(map(len, runs.values()))
+    method_count = len(runs)
+    expected = method_count * len(SEEDS)
     book.properties.title = "Batch 010 · TR 和 LoRA 的 A 方式实验与 LSTM 基线"
-    book.properties.subject = "数字期望回归 · 10 种方法 · 4 个随机种子"
-    summary["A1"] = f"Batch 010    数字期望回归    已完成 {count}/40 次测试（均值 ± 样本标准差）"
-    numeric["A1"] = "Batch 010    10 种方法数值汇总（根据逐种子明细计算，仅统计完成项）"
-    detail.title = "逐种子明细_40项"
-    detail["A1"] = f"Batch 010    已完成 {count}/40 次测试（100 轮，关闭早停，按三任务等权验证误差选模）"
+    book.properties.subject = f"数字期望回归 · {method_count} 种方法 · 4 个随机种子"
+    summary["A1"] = f"Batch 010    数字期望回归    已完成 {count}/{expected} 次测试（均值 ± 样本标准差）"
+    numeric["A1"] = f"Batch 010    {method_count} 种方法数值汇总（根据逐种子明细计算，仅统计完成项）"
+    detail.title = f"逐种子明细_{expected}项"
+    detail["A1"] = f"Batch 010    已完成 {count}/{expected} 次测试（100 轮，关闭早停，按三任务等权验证误差选模）"
     summary["O2"] = detail["AB2"] = "已统计GFLOPs/步"
     sub["A1"] = sub["A1"].value.replace("四种子", "已完成种子")
-    groups.band(15, 13, cwru_title.replace("四种子", "已完成种子"))
-    groups.row(16, 14, cwru_headers)
+    cwru_offset = method_count + 4
+    groups.band(cwru_offset + 1, 13, cwru_title.replace("四种子", "已完成种子"))
+    groups.row(cwru_offset + 2, 14, cwru_headers)
     # Strip old winners from the CWRU row templates before comparing all completed methods.
     for row in (16, 18):
         groups.styles[row][3:] = [groups.styles[row][5]] * len(groups.styles[row][3:])
@@ -247,19 +256,22 @@ def populate(book, runs):
                            avg.get("supported_fwd_bwd_gflops_per_step"), avg.get("ckpt")])
         template = 4 if i < 2 or name == "lstm" else 6
         groups.row(r, template, prefix + [show(k, ".2f") for k in rul])
-        groups.row(r+14, template+12, prefix + [avg.get(k) for k in classes])
+        groups.row(r + cwru_offset, template+12, prefix + [avg.get(k) for k in classes])
     main.highlight(5, top, order, {"cmapss-v2_rmse", "cmapss-v2_mae", "eq"}, main.styles[3][4])
     groups.highlight(4, top, rul, set(rul), groups.styles[3][3])
-    groups.highlight(4, {r+14: v for r, v in top.items()}, classes, set(), groups.styles[15][3])
-    main.band(14, 12, "说明")
+    groups.highlight(4, {r + cwru_offset: v for r, v in top.items()}, classes, set(), groups.styles[15][3])
+    note = method_count + 4
+    main.band(note, 12, "说明")
     notes = ["每项计划运行 7、42、3407、2025 四个种子。未完成的方法标注完成数，统计已完成种子，单一种子只显示实测值。绿色仅比较已完成四个种子的方法。",
              old_notes[0][3:], "Δm% 为相对同种子 LoRA1 的两项 F1 增幅与 RMSE 降幅的等权平均。参数量统计全部可训练权重。",
              old_notes[1][3:], "LSTM 为从头训练的两层共享模型。寿命预测沿用 26 个数值的概率期望，分类采用类别交叉熵。T5 方法沿用冻结的原生输出头。",
              "性能分析器未统计 cuDNN 的融合 LSTM 算子，无法直接比较计算量，因此 LSTM 的 GFLOPs 栏留空。"]
-    for r, text in enumerate(notes, 15):
-        main.band(r, 13, f"{r-14}. {text}")
-    records.band(44, 36, detail_note + "cuDNN 的融合 LSTM 算子未被计入，相关计算量留空。")
-    groups.band(28, 24, "DE 和 FE 表示记录来源，均读取驱动端通道。绿色标出已完成四个种子的方法中各列最优均值，并列时全部标出。")
+    if SHARED_ONLY in runs:
+        notes.append("ffn_cross_grouped_uv 为纯共享 TR4，移除 Shared-Private TR4 的任务私有层核和门控。配对差值页按同一种子计算纯共享组减去 Shared-Private 组。")
+    for i, text in enumerate(notes, 1):
+        main.band(note + i, 13, f"{i}. {text}")
+    records.band(expected + 4, 36, detail_note + "cuDNN 的融合 LSTM 算子未被计入，相关计算量留空。")
+    groups.band(cwru_offset * 2, 24, "DE 和 FE 表示记录来源，均读取驱动端通道。绿色标出已完成四个种子的方法中各列最优均值，并列时全部标出。")
     write_pairs(diffs, runs)
     for sheet in book:
         sheet.print_area = sheet.dimensions

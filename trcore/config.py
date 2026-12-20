@@ -15,10 +15,11 @@ LSTM_TASKS = ("cwru-v2", "cmapss-v2", "psm-old")
 COMPUTE_MODES = ("dense", "uv", "grouped_uv", "icr_uv", "direct")
 SELECTION_MODES = ("equal_relative", "worst_plus_mean")
 OUTPUT_MODES = ("text", "hybrid", "integer_text", "numeric_expectation")
-CMAPSS_TASKS = ("cmapss", "cmapss-full", "cmapss-v2")
+V4_TASKS = ("cwru-v4", "cmapss-v4", "tep-v4")
+CMAPSS_TASKS = ("cmapss", "cmapss-full", "cmapss-v2", "cmapss-v4")
 PSM_TASKS = ("psm", "psm-old", "psm-v2", "psm-grouped")
 TASKS = ("cwru", "cmapss", "psm", "xjtu-sy", "cwru-12k-4", "cmapss-full", "psm-old",
-         "cwru-v2", "cmapss-v2", "psm-v2", "psm-grouped", "tep")
+         "cwru-v2", "cmapss-v2", "psm-v2", "psm-grouped", "tep", *V4_TASKS)
 
 
 @dataclass
@@ -137,6 +138,9 @@ class Config:
                 raise ValueError("lstm does not support Mean Teacher")
         if "psm-grouped" in self.tasks and len(set(self.tasks).intersection(PSM_TASKS)) > 1:
             raise ValueError("Mixing psm-grouped with another PSM version can expose held-out timestamps")
+        for task in set(self.tasks).intersection(V4_TASKS):
+            if any(other != task and other.split("-")[0] == task.split("-")[0] for other in self.tasks):
+                raise ValueError(f"Mixing {task} with an earlier version risks split leakage")
         for name in ("teacher_decay", "teacher_weight", "teacher_noise_std"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")

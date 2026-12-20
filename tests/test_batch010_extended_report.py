@@ -3,7 +3,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from batch010_extended_report import BASELINE, LSTM, SOURCES, TASKS, TR3, digest, read, summarize, write
+from batch010_extended_report import (BASELINE, LSTM, SHARED_ONLY, SOURCES, TASKS, TR3, TR4,
+                                      digest, read, summarize, write)
 
 
 SEEDS = (7, 42, 3407, 2025)
@@ -40,9 +41,13 @@ class ExtendedReportTests(unittest.TestCase):
         else:
             run.mkdir()
             write(run / "validation_manifest.json", dict(seed=seed))
-            write(run / "config.json", dict(seed=seed, split_seed=seed, name=method, tasks=list(TASKS),
-                                            output_mode="numeric_expectation", epochs=100,
-                                            selection_mode="equal_relative", early_stopping=False))
+            cfg = dict(seed=seed, split_seed=seed, name=method, tasks=list(TASKS),
+                       output_mode="numeric_expectation", epochs=100,
+                       selection_mode="equal_relative", early_stopping=False)
+            if method == SHARED_ONLY:
+                cfg.update(method="matrix_tr", sharing="ffn_cross", compute="grouped_uv",
+                           layer_routing="none", task_layer_cores=False, tr_rank=4)
+            write(run / "config.json", cfg)
             metrics = {"cmapss-v2": dict(rmse=value, mae=value - 1, invalid_rate=0),
                        "cwru-v2": dict(f1=.9), "psm-old": dict(f1=.95)}
             write(run / "experiment_summary.json", dict(
@@ -81,6 +86,41 @@ class ExtendedReportTests(unittest.TestCase):
         self.assertEqual(len({(r["seed"], r["method"]) for r in rows}), 40)
         self.assertFalse(any(r["method"].startswith("C__") for r in rows))
         self.assertEqual(final["paired_aggregate"][LSTM]["n_seeds"], 4)
+        self.assertNotIn(SHARED_ONLY, final["methods"])
+        self.assertNotIn("shared_only_ablation", final)
+        self.prepare("A_TR_shared_only")
+        queued = summarize(self.parent)
+        self.assertEqual((queued["expected_runs"], queued["pending_runs"]), (44, 4))
+        self.assertEqual(queued["shared_only_ablation"]["paired_aggregate"]["n_seeds"], 0)
+        for seed in SEEDS:
+            self.finish("A_TR_shared_only", SHARED_ONLY, seed)
+        extended = summarize(self.parent)
+        self.assertTrue(extended["complete"])
+        self.assertEqual(extended["completed_runs"], 44)
+        self.assertEqual(extended["paired_aggregate"][SHARED_ONLY]["n_seeds"], 4)
+
+    def test_shared_only_pairs_use_common_seeds_and_shared_private_reference(self):
+        self.prepare("A_TR_shared_only")
+        self.finish(".", TR4, 7, 12.0)
+        self.finish(".", TR4, 3407, 10.0)
+        self.finish("A_TR_shared_only", SHARED_ONLY, 7, 13.0)
+        run = self.finish("A_TR_shared_only", SHARED_ONLY, 42, 8.0)
+        result = summarize(self.parent)["shared_only_ablation"]
+        self.assertEqual((result["method"], result["baseline"]), (SHARED_ONLY, TR4))
+        self.assertEqual(result["paired_aggregate"]["seeds"], [7])
+        self.assertEqual(result["paired_deltas"][0]["cmapss-v2_rmse"], 1.0)
+        self.finish(".", TR4, 42, 11.0)
+        result = summarize(self.parent)["shared_only_ablation"]
+        self.assertEqual(result["paired_aggregate"]["seeds"], [7, 42])
+        self.assertEqual(result["paired_aggregate"]["cmapss-v2_rmse"]["mean"], -1.0)
+        report = (self.output / "comparison.md").read_text()
+        self.assertIn("纯共享 TR4 − Shared-Private TR4", report)
+        self.assertIn("-1.0000 ± 2.8284", report)
+        cfg = read(run / "config.json")
+        for drift in (dict(layer_routing="shared_private"), dict(task_layer_cores=True), dict(tr_rank=3)):
+            write(run / "config.json", dict(cfg, **drift))
+            with self.assertRaisesRegex(ValueError, "protocol"):
+                summarize(self.parent)
 
     def test_retry_and_matched_seeds(self):
         self.prepare("A_TR_r3")

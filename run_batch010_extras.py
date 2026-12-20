@@ -17,8 +17,10 @@ from trcore.data import digest
 BASE = "A__shared_private_grouped_uv"
 # Keep the original two seed-7 jobs in place. Seeds are paired by ID, not device.
 CARDS = {"r3": {"7": 3, "42": 5, "3407": 4, "2025": 6},
+         "shared_only": {"7": 3, "42": 6, "3407": 5, "2025": 4},
          "lstm": {"7": 5, "42": 3, "3407": 4, "2025": 6}}
 EXTRAS = {"r3": ("A_TR_r3", BASE + "_r3", 3, 26000),
+          "shared_only": ("A_TR_shared_only", "A__ffn_cross_grouped_uv", 3, 26000),
           "lstm": ("A_LSTM", "A__lstm", 5, 4096)}
 
 
@@ -31,6 +33,9 @@ def command(template, batch, seed, kind, uuid):
         del cmd[pos:pos+2]
     if kind == "r3":
         cmd.extend(["--tr-rank", "3"])
+    elif kind == "shared_only":
+        cmd.extend(["--tr-rank", "4"])
+        cmd[cmd.index("--layer-routing")+1] = "none"
     else:
         cmd[cmd.index("--method")+1] = "lstm"
         cmd[cmd.index("--layer-routing")+1] = "none"
@@ -50,6 +55,8 @@ def check_config(cfg, ref, batch, seed, kind, uuid):
     expected = dict(ref, name=EXTRAS[kind][1], save_root=str(batch / f"seed{seed}"), gpu=uuid)
     if kind == "r3":
         expected.update(tr_rank=3)
+    elif kind == "shared_only":
+        expected.update(layer_routing="none", task_layer_cores=False)
     else:
         expected.update(method="lstm", layer_routing="none")
     if cfg != expected:
@@ -67,7 +74,7 @@ def prepare(batch, kind):
     ref = original.verify(batch.parent)
     if str(Path(sys.executable).absolute()) != ref["python_executable"] or dependency_info() != ref["library_versions"]:
         raise ValueError("Use the Batch 010 environment")
-    if kind == "r3":
+    if kind in ("r3", "shared_only"):
         cfg, _ = parse_config(ref["seeds"]["7"]["commands"][BASE][3:])
         if model_fingerprint(cfg) != ref["backbone_sha256"]:
             raise ValueError("Backbone changed from 010")
@@ -81,12 +88,17 @@ def prepare(batch, kind):
                 reference_method=BASE, methods=[name], output_modes={"A": "numeric_expectation"},
                 expected_runs=len(ref["seeds"]), seeds={}, gpu_map=CARDS[kind], max_gpus=4,
                 concurrency_per_gpu=1, idle_policy=dict(poll_seconds=20, min_launch_free_mib=min_free))
-    if kind == "r3":
-        plan.update(tr_rank=3, backbone_sha256=ref["backbone_sha256"],
+    if kind in ("r3", "shared_only"):
+        plan.update(tr_rank=3 if kind == "r3" else 4, backbone_sha256=ref["backbone_sha256"],
                     numeric_rul_token_ids=ref["numeric_rul_token_ids"])
     else:
         plan.update(model="Shared two-layer LSTM trained from scratch, no T5",
                     classification="4/2 logits, cross-entropy and argmax")
+    if kind == "shared_only":
+        # ~22 GiB for the PyTorch allocator on a 95,830 MiB H100 NVL.
+        plan["child_env"] = dict(ref["child_env"], TR_CUDA_MEMORY_FRACTION="0.235")
+        plan.update(launch_order=[6, 4, 3, 5], launch_stagger_seconds=25)
+        plan["idle_policy"].update(poll_seconds=10, stable_samples=2)
     with TemporaryDirectory(dir=batch.parent, prefix=".prepare-010-") as tmp:
         stage = Path(tmp) / batch.name
         runtime = stage / "runtime"
@@ -146,9 +158,9 @@ def verify(batch):
     for rel, sha in plan["runtime_sha256"].items():
         if digest(batch / "runtime" / rel) != sha:
             raise ValueError(f"Frozen file changed: {rel}")
-        if plan["kind"] == "r3" and (rel.startswith("trcore/") or rel == "train.py"):
+        if plan["kind"] in ("r3", "shared_only") and (rel.startswith("trcore/") or rel == "train.py"):
             if sha != ref["runtime_sha256"][rel]:
-                raise ValueError(f"Rank 3 training code differs from 010: {rel}")
+                raise ValueError(f"TR training code differs from 010: {rel}")
     if parallel and (plan["gpu_map"] != CARDS[plan["kind"]] or plan["max_gpus"] != 4
                      or len({s["gpu_uuid"] for s in plan["seeds"].values()}) != 4):
         raise ValueError("Unexpected multi-GPU plan")
@@ -172,15 +184,27 @@ def verify(batch):
 def dispatch(states, snapshot, streaks, plan, elapsed):
     """One job per physical card within this method, including adopted jobs."""
     busy = {st.get("gpu_uuid", plan.get("gpu_uuid")) for st in states.values() if st["active_jobs"]}
-    for st in states.values():
+    policy = plan["idle_policy"]
+    lanes = states.values()
+    if "launch_order" in plan:
+        lanes = sorted(lanes, key=lambda st: plan["launch_order"].index(st["gpu"]))
+    for st in lanes:
         pending = original.unfinished(st)
         uuid = st.get("gpu_uuid", plan.get("gpu_uuid"))
         gpu = snapshot.get(uuid)
         if (not pending or uuid in busy or not gpu or gpu["index"] != st.get("gpu", plan.get("gpu"))
-                or gpu["memory_free_mib"] < plan["idle_policy"]["min_launch_free_mib"]):
+                or gpu["memory_free_mib"] < policy["min_launch_free_mib"]):
+            streaks.pop(uuid, None)
             continue
+        if "launch_order" in plan:
+            streaks[uuid] = streaks.get(uuid, 0) + 1
+            if (streaks[uuid] < policy["stable_samples"]
+                    or min(elapsed.values(), default=float("inf")) < plan["launch_stagger_seconds"]):
+                continue
         busy.add(uuid)
         yield st, pending[0]
+        if "launch_order" in plan:
+            return
 
 
 def local_report(batch):

@@ -30,6 +30,11 @@ class ExtraQueueTests(unittest.TestCase):
                 if kind == "r3":
                     self.assertEqual(cmd.count("--tr-rank"), 1)
                     self.assertEqual(cfg["tr_rank"], 3)
+                elif kind == "shared_only":
+                    self.assertEqual(cmd.count("--tr-rank"), 1)
+                    self.assertEqual(cfg, dict(ref, name=name, layer_routing="none", gpu="uuid",
+                                               save_root=str(batch / f"seed{seed}")))
+                    self.assertFalse(cfg["task_layer_cores"])
                 else:
                     self.assertEqual((cfg["method"], cfg["layer_routing"]), ("lstm", "none"))
                 with self.assertRaisesRegex(ValueError, "epochs"):
@@ -68,13 +73,39 @@ class ExtraQueueTests(unittest.TestCase):
             states["7"]["active_jobs"][name] = dict(pid=300)
             snapshot["card6"]["memory_free_mib"] = threshold-1
             ready = list(dispatch(states, snapshot, {}, plan, {}))
-            self.assertEqual([s["seed"] for s, _ in ready], [42, 3407])
+            self.assertEqual([s["seed"] for s, _ in ready],
+                             [int(s) for s, card in lanes.items() if s != "7" and card != 6])
             for st, method in ready:
                 st["active_jobs"][method] = dict(pid=301)
             snapshot["card6"]["memory_free_mib"] = threshold
-            self.assertEqual(list(dispatch(states, snapshot, {}, plan, {})), [(states["2025"], name)])
-            states["2025"]["completed"].append(dict(method=name))
+            held = next(s for s, card in lanes.items() if card == 6)
+            self.assertEqual(list(dispatch(states, snapshot, {}, plan, {})), [(states[held], name)])
+            states[held]["completed"].append(dict(method=name))
             self.assertEqual(list(dispatch(states, snapshot, {}, plan, {})), [])
+
+    def test_shared_only_stagger_and_memory_check(self):
+        _, name, _, threshold = EXTRAS["shared_only"]
+        plan = dict(launch_order=[6, 4, 3, 5], launch_stagger_seconds=25,
+                    idle_policy=dict(min_launch_free_mib=threshold, stable_samples=2))
+        lanes = CARDS["shared_only"]
+        states = {s: dict(seed=int(s), gpu=g, gpu_uuid=f"card{g}", active_jobs={}, completed=[],
+                          failed=[], order=[name]) for s, g in lanes.items()}
+        snapshot = {f"card{g}": dict(index=g, memory_free_mib=threshold) for g in lanes.values()}
+        streaks = {}
+
+        def poll(seconds):
+            return list(dispatch(states, snapshot, streaks, plan, {42: seconds}))
+
+        self.assertFalse(poll(30))
+        for seed in ("42", "2025", "7"):
+            self.assertFalse(poll(24))
+            self.assertEqual(poll(25), [(states[seed], name)])
+            states[seed]["active_jobs"][name] = dict(pid=123)
+        snapshot["card5"]["memory_free_mib"] -= 1
+        self.assertFalse(poll(30))
+        snapshot["card5"]["memory_free_mib"] += 1
+        self.assertFalse(poll(30))
+        self.assertEqual(poll(40), [(states["3407"], name)])
 
     def test_archive_preserves_original_and_only_appends_new_tests(self):
         with tempfile.TemporaryDirectory() as tmp:

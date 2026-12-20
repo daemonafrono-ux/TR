@@ -10,7 +10,7 @@ from sklearn.model_selection import train_test_split
 import torch
 from torch.utils.data import Dataset, Sampler
 
-from .config import CMAPSS_TASKS, PSM_TASKS, ROOT
+from .config import CMAPSS_TASKS, PSM_TASKS, ROOT, V4_TASKS
 
 PROMPTS = {
     "cwru": "Diagnose the fault based on the vibration signal: ",
@@ -22,8 +22,9 @@ PROMPTS = {
 PROMPTS.update({"cwru-12k-4": PROMPTS["cwru"], "cmapss-full": PROMPTS["cmapss"],
                 "cwru-v2": PROMPTS["cwru"], "cmapss-v2": PROMPTS["cmapss"]})
 PROMPTS.update(dict.fromkeys(PSM_TASKS, PROMPTS["psm"]))
-RUL_SCALES = {"cmapss": 125.0, "cmapss-full": 125.0, "cmapss-v2": 125.0, "xjtu-sy": 100.0}
-CLASSIFICATION_TASKS = {"cwru", "cwru-12k-4", "cwru-v2", "tep", *PSM_TASKS}
+PROMPTS.update({task: PROMPTS[task.removesuffix("-v4")] for task in V4_TASKS})
+RUL_SCALES = {**dict.fromkeys(CMAPSS_TASKS, 125.0), "xjtu-sy": 100.0}
+CLASSIFICATION_TASKS = {"cwru", "cwru-12k-4", "cwru-v2", "tep", "cwru-v4", "tep-v4", *PSM_TASKS}
 CMAPSS_SUBSETS = ("FD001", "FD002", "FD003", "FD004")
 NPY_FILES = ("x_train.npy", "y_train.npy", "x_test.npy", "y_test.npy")
 
@@ -337,6 +338,63 @@ def tep_split(folder, labels, test_labels, source_sha256, ratio):
     return list(range(train)), list(range(train, train + val)), extra
 
 
+def v4_entry(folder, task, labels, test_labels, hashes, ratio, seed):
+    """Use the preparation's own grouping, excluded windows and train-only transforms."""
+    path = folder / f"splits/seed{seed}.json"
+    summary = json.loads((folder / "summary.json").read_text())
+    entry = json.loads(path.read_text())
+    if (ratio != 0.2 or entry["seed"] != seed or summary["task"] != task
+            or summary["array_sha256"] != hashes or entry.get("source_sha256", hashes) != hashes):
+        raise ValueError(f"{task}: unexpected V4 split or array hashes")
+    for key, file in (("windows_sha256", "windows.csv"), ("summary_sha256", "summary.json")):
+        actual = digest(folder / file)
+        if entry.get(key, actual) != actual or summary.get(key, actual) != actual:
+            raise ValueError(f"{task}: {file} changed")
+        entry[key] = actual
+    entry.update(source_sha256=hashes, split_sha256=digest(path))
+    if task == "cwru-v4" and (entry["split_sha256"] != summary["splits"][str(seed)]["sha256"]
+                              or entry["train_val_sample_overlap"] or entry["normalization"] is None):
+        raise ValueError("CWRU-v4 split changed or overlaps validation")
+    if task == "cmapss-v4" and entry["split_sha256"] != summary["split_sha256"][str(seed)]:
+        raise ValueError("C-MAPSS-v4 engine split changed")
+    if task == "tep-v4" and (digest(folder / "transform.npz") != entry["transform_sha256"]
+                             or entry["transform_sha256"] != summary["transform_sha256"]
+                             or entry["normalization"] is not None
+                             or entry["train_indices"] != list(range(33600))
+                             or entry["validation_indices"] != list(range(33600, 42000))):
+        raise ValueError("TEP-v4 fixed split or transform changed")
+    train, val = entry["train_indices"], entry["validation_indices"]
+    omitted = entry.get("dropped_indices", [])
+    if (not train or not val or entry["source_size"] != len(labels) or entry["test_size"] != len(test_labels)
+            or entry["train_size"] != len(train) or entry["validation_size"] != len(val)
+            or (task != "cwru-v4" and omitted)
+            or sorted(train + val + omitted) != list(range(len(labels)))):
+        raise ValueError(f"{task}: disjoint train, validation and excluded windows required")
+    for source, count in (("train", len(labels)), ("test", len(test_labels))):
+        x = np.load(folder / f"x_{source}.npy", mmap_mode="r")
+        if x.dtype != np.float32 or x.shape != (count, 30, 28):
+            raise ValueError(f"{task}: invalid {source} shape or dtype")
+    norm = entry["normalization"]
+    if norm is not None:
+        params = np.asarray([norm["scale"], norm["shift"]], dtype=np.float32)
+        if params.shape != (2, 28) or not np.isfinite(params).all() or (params[0] <= 0).any():
+            raise ValueError(f"{task}: invalid train-fold normalization")
+    folds = (labels[train], labels[val], test_labels.reshape(-1))
+    if task == "cmapss-v4":
+        if (norm is None or len(labels) != 85770 or len(test_labels) != 248
+                or not np.array_equal(np.unique(labels), np.arange(126))
+                or not np.isin(test_labels, np.arange(126)).all()):
+            raise ValueError("Expected full FD001–003 and 248 FD004 terminal windows")
+    else:
+        for y, count in zip(folds, (1600, 400, 2000)):
+            classes, counts = np.unique(y, return_counts=True)
+            if task == "cwru-v4" and not np.array_equal(classes, np.arange(10)):
+                raise ValueError("Expected all ten CWRU classes")
+            if task == "tep-v4" and (not np.array_equal(classes, np.arange(21)) or (counts != count).any()):
+                raise ValueError("Expected balanced 21-class TEP")
+    return entry
+
+
 def build_manifest(root, tasks, ratio, seed):
     root = Path(root)
     entries = {}
@@ -345,6 +403,9 @@ def build_manifest(root, tasks, ratio, seed):
         labels = np.load(folder / "y_train.npy").reshape(-1)
         test_labels = np.load(folder / "y_test.npy", mmap_mode="r")
         source_sha256 = {name: digest(folder / name) for name in NPY_FILES}
+        if task in V4_TASKS:
+            entries[task] = v4_entry(folder, task, labels, test_labels, source_sha256, ratio, seed)
+            continue
         if task in {"cmapss", "cmapss-full", "cmapss-v2"}:
             train, val, extra = engine_split(folder, labels, ratio, seed)
         elif task == "cwru-v2":
@@ -371,7 +432,7 @@ def build_manifest(root, tasks, ratio, seed):
             "test_size": len(test_labels), "source_sha256": source_sha256, **extra,
         }
     limitations = []
-    if (set(tasks) & {"cwru", "psm", "psm-old"}) or (not set(tasks) & {"cwru-12k-4", "cwru-v2", "psm-v2", "psm-grouped", "tep"}):
+    if (set(tasks) & {"cwru", "psm", "psm-old"}) or (not set(tasks) & {"cwru-12k-4", "cwru-v2", "psm-v2", "psm-grouped", "tep", *V4_TASKS}):
         limitations.append("CWRU/PSM lack source-recording IDs and original scaler provenance; window-level holdout cannot certify absence of pre-existing leakage.")
     if "cwru-12k-4" in tasks:
         limitations.append("CWRU-12k-4 train/test are chronological with a guard gap; validation is a stratified window holdout within the training pool, whose scaler includes validation windows. Recording identity is shared across splits.")
@@ -394,6 +455,12 @@ def build_manifest(root, tasks, ratio, seed):
                        "Evaluate only after validation checkpoint selection.")
         limitations.append("TEP measures supervised detection of known simulated faults after injection. "
                            "The matched subset does not estimate natural fault prevalence or detection latency.")
+    if "cwru-v4" in tasks:
+        limitations.append("CWRU-v4 validation shares recordings with training but excludes overlapping samples. The extra 48 kHz recordings are training only. Test uses the original 3 HP holdout.")
+    if "cmapss-v4" in tasks:
+        limitations.append("C-MAPSS-v4 holds out engines within FD001–003 for validation. Only the official FD004 test trajectories are evaluated, one terminal window per engine.")
+    if "tep-v4" in tasks:
+        limitations.append("TEP-v4 measures balanced 21-way classification with four windows per simulation. Windows from the same simulation are correlated.")
     return {"version": 1, "mode": "train_holdout", "seed": seed, "validation_ratio": ratio,
             "data_root": str(root.resolve()), "tasks": entries,
             "test_policy": test_policy,
@@ -405,7 +472,7 @@ def validate_manifest(manifest, expected):
         raise ValueError("Manifest must use train_holdout with the requested split seed")
     if manifest.get("validation_ratio") != expected["validation_ratio"]:
         raise ValueError("Manifest validation ratio differs from requested ratio")
-    if set(expected["tasks"]) & {"cmapss-full", "cmapss-v2", "psm-v2", "psm-grouped", "tep"}:
+    if set(expected["tasks"]) & {"cmapss-full", "cmapss-v2", "psm-v2", "psm-grouped", "tep", *V4_TASKS}:
         for key in ("version", "data_root", "test_policy", "limitations"):
             if manifest.get(key) != expected[key]:
                 raise ValueError(f"Manifest mismatch: {key}")
@@ -424,6 +491,8 @@ def validate_manifest(manifest, expected):
             raise ValueError("psm-grouped manifest mismatch for prepared event groups")
         if task == "tep" and entry != fresh:
             raise ValueError("TEP manifest mismatch for prepared simulation runs")
+        if task in V4_TASKS and entry != fresh:
+            raise ValueError(f"{task}: changed split or preprocessing")
         if task == "cwru-v2":
             for key in ("train_loads_hp", "test_loads_hp", "dropped_overlap_windows", "train_val_sample_overlap", "normal_val_blocks"):
                 if entry.get(key) != fresh[key]:
