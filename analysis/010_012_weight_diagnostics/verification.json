@@ -1,0 +1,29 @@
+{
+  "complete": true,
+  "checkpoints": 24,
+  "links": 213,
+  "tr_positions": 4608,
+  "lora_positions": 3072,
+  "joint_seeds": 16,
+  "check_values": 17472,
+  "max_diff": 3.497202527569243e-15,
+  "figure_pairs": 55,
+  "scripts": {
+    "run_all.sh": "fbd7bf69fd5c8cf94747c83666d092a080b866938b745b839742e2c8b8489a17",
+    "scripts/capacity.py": "1b9a05e75eb4209d39428e7e165fe9d2e696888bc7b4e16743ac763a08294d34",
+    "scripts/inventory.py": "796921ca85bce4e4f12a41f3500df3db83a387578bc595d813bc9d724644858b",
+    "scripts/joint.py": "2c3fcb2b894d5fd7315bd11eb77c9e5702fc65f86dec30563aca21c8f2fe7484",
+    "scripts/joint_chapter.py": "fcf57cfbc911b8a97b9060890576d2004bcbbf74fb73a8f80392152ecac400d3",
+    "scripts/joint_plots.py": "a7ff9b37428cfa6f8211fa5d0fc1c87551a0b4891b5238211d5c4c743891b309",
+    "scripts/joint_report.py": "5d6c80eb8df4c114638f3635edc663678c6f7538585a3f97cecbee32aeaef0d4",
+    "scripts/report.py": "26337d2662039f7a4c141a804e321e4f75b6568c81bc6bceea2f93c8f64f169b",
+    "scripts/selection.py": "c270fde923f43548e040e6b0904bb1e1d5bf93c1cd3d5b573633ce7620764ed3",
+    "scripts/synthesis.py": "45418dff4699f68c97d50831e031649a8c5da0bd34bceceb7498607b546ae6df",
+    "scripts/tr_weights.py": "ed303ea5b6a81f18e502301a8a90cf1e25e8011f74a31cc29fea68880272fa1e",
+    "scripts/tr_weights_chapter.py": "6c0f5c16d4f374ca8edfde3655c08c78db402b486d8caa13ff6653f2d90d9a68",
+    "scripts/tr_weights_figures.py": "593da8f4f68a489247c821dc19de200928e1ffbc16aebcde486003b22cad3887",
+    "scripts/tr_weights_report.py": "4fae38f787dffd14c4557f463d4b973d84553383c49307f8bf2a8447cdecb639",
+    "scripts/verify.py": "0d411db27287ca7411065c77f541a7a03ab883cba48d56bdf644bfee3f964b6b",
+    "scripts/wide.py": "5147e05f6ac33df748d3d19315d22e24dc5ea617c2c6be5242d6e858935c08b5"
+  }
+}

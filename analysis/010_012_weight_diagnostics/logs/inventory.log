@@ -1,0 +1,33 @@
+CPU only, nice 15 Python 3.11.15 (main, Mar 11 2026, 17:20:07) [GCC 14.3.0] /home/xqf/projects/TR/.venv/bin/python
+Batch 010 /home/xqf/projects/TR/save/010_DataV2_NoES100_EqualRel_AC_4seeds
+Special tokens have been added in the vocabulary, make sure the associated word embeddings are fine-tuned or trained.
+  verified 7 LoRA1 best epoch 86 test outputs 6808 invalid 0
+  verified 7 LoRA16 best epoch 73 test outputs 6808 invalid 0
+  verified 7 TR4 best epoch 92 test outputs 6808 invalid 0
+  verified 42 LoRA1 best epoch 85 test outputs 6808 invalid 0
+  verified 42 LoRA16 best epoch 69 test outputs 6808 invalid 0
+  verified 42 TR4 best epoch 95 test outputs 6808 invalid 0
+  verified 3407 LoRA1 best epoch 99 test outputs 6808 invalid 0
+  verified 3407 LoRA16 best epoch 66 test outputs 6808 invalid 0
+  verified 3407 TR4 best epoch 95 test outputs 6808 invalid 0
+  verified 2025 LoRA1 best epoch 86 test outputs 6808 invalid 1
+  verified 2025 LoRA16 best epoch 89 test outputs 6808 invalid 0
+  verified 2025 TR4 best epoch 99 test outputs 6808 invalid 0
+Batch 010 OK
+Batch 012 /home/xqf/projects/TR/save/012_TEP_NoES100_EqualRel_A_4seeds
+Special tokens have been added in the vocabulary, make sure the associated word embeddings are fine-tuned or trained.
+  verified 7 LoRA1 best epoch 92 test outputs 6606 invalid 0
+  verified 7 LoRA16 best epoch 64 test outputs 6606 invalid 0
+  verified 7 TR4 best epoch 79 test outputs 6606 invalid 0
+  verified 42 LoRA1 best epoch 92 test outputs 6606 invalid 0
+  verified 42 LoRA16 best epoch 67 test outputs 6606 invalid 0
+  verified 42 TR4 best epoch 100 test outputs 6606 invalid 0
+  verified 3407 LoRA1 best epoch 92 test outputs 6606 invalid 0
+  verified 3407 LoRA16 best epoch 72 test outputs 6606 invalid 0
+  verified 3407 TR4 best epoch 99 test outputs 6606 invalid 0
+  verified 2025 LoRA1 best epoch 92 test outputs 6606 invalid 0
+  verified 2025 LoRA16 best epoch 83 test outputs 6606 invalid 0
+  verified 2025 TR4 best epoch 94 test outputs 6606 invalid 0
+Batch 012 OK
+Cross-batch config differences ['save_root', 'split_manifest', 'tasks'] runtime differences ['trcore/config.py', 'trcore/data.py', 'trcore/layer_routing.py', 'trcore/metrics.py']
+PASS 24 selected runs, 2400 validation records, 72 test prediction files

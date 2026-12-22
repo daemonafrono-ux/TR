@@ -1,0 +1,13 @@
+batch,method,check,values,max_abs_error
+010,LoRA16,side spectra,3136,7.771561172376096e-16
+010,LoRA16,layer unfolding,560,4.996003610813204e-16
+010,LoRA16,two-sided projections,672,2.3314683517128287e-15
+010,LoRA1,side spectra,3136,7.771561172376096e-16
+010,LoRA1,layer unfolding,560,5.551115123125783e-16
+010,LoRA1,two-sided projections,672,2.886579864025407e-15
+012,LoRA16,side spectra,3136,7.771561172376096e-16
+012,LoRA16,layer unfolding,560,4.440892098500626e-16
+012,LoRA16,two-sided projections,672,2.1094237467877974e-15
+012,LoRA1,side spectra,3136,8.881784197001252e-16
+012,LoRA1,layer unfolding,560,5.551115123125783e-16
+012,LoRA1,two-sided projections,672,3.497202527569243e-15
