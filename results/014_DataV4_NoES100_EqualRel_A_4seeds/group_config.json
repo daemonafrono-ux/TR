@@ -1,0 +1,178 @@
+{
+  "protocol": "tr-clean-v1",
+  "batch_name": "014_DataV4_NoES100_EqualRel_A_4seeds",
+  "epochs": 100,
+  "early_stopping": false,
+  "keep_checkpoints": 20,
+  "selection_mode": "equal_relative",
+  "selection_rul_reference": 0.0,
+  "backbone_sha256": {
+    "config.json": "46dd7cb62d29c81fb551e0ef1ea274c24a46ba441eeb948897706252933df033",
+    "spiece.model": "d60acb128cf7b7f2536e8f38a5b18a05535c9e14c7a355904270e15b0945ea86",
+    "model.safetensors": "a90903540cc02cbeb7ff9f823f1a80eb778c7e22426a0e620b01c77a5ec8f5b4"
+  },
+  "numeric_rul_values": [
+    0,
+    5,
+    10,
+    15,
+    20,
+    25,
+    30,
+    35,
+    40,
+    45,
+    50,
+    55,
+    60,
+    65,
+    70,
+    75,
+    80,
+    85,
+    90,
+    95,
+    100,
+    105,
+    110,
+    115,
+    120,
+    125
+  ],
+  "numeric_rul_token_ids": [
+    632,
+    755,
+    1714,
+    1808,
+    1755,
+    1828,
+    1458,
+    2469,
+    2445,
+    2128,
+    1752,
+    3769,
+    3328,
+    4122,
+    2518,
+    3072,
+    2079,
+    4433,
+    2394,
+    3301,
+    2915,
+    12869,
+    19277,
+    15660,
+    15518,
+    10124
+  ],
+  "methods": [
+    "A__shared_private_grouped_uv",
+    "A__lora1",
+    "A__lora16"
+  ],
+  "output_modes": {
+    "A": "numeric_expectation"
+  },
+  "tasks": [
+    "cwru-v4",
+    "cmapss-v4",
+    "tep-v4"
+  ],
+  "expected_runs": 12,
+  "test_sizes": {
+    "cwru-v4": 3611,
+    "cmapss-v4": 248,
+    "tep-v4": 42000
+  },
+  "seeds": {
+    "7": {
+      "order": [
+        "A__shared_private_grouped_uv",
+        "A__lora1",
+        "A__lora16"
+      ],
+      "split_sha256": "702cce063ae1d5ef0fc32e4bce5020d37b66903d1bf65505ed994caebb1c4cd5",
+      "steps_per_epoch": 1818,
+      "train_sizes": {
+        "cwru-v4": 14027,
+        "cmapss-v4": 68682,
+        "tep-v4": 33600
+      },
+      "task_probabilities": {
+        "cwru-v4": 0.2643316206296282,
+        "cmapss-v4": 0.42289186084933,
+        "tep-v4": 0.3127765185210419
+      }
+    },
+    "2025": {
+      "order": [
+        "A__shared_private_grouped_uv",
+        "A__lora1",
+        "A__lora16"
+      ],
+      "split_sha256": "be6599704587597b44793adcd458d515ebccd16a795ce0e3a2b4b98ce62c2f3c",
+      "steps_per_epoch": 1820,
+      "train_sizes": {
+        "cwru-v4": 14030,
+        "cmapss-v4": 68828,
+        "tep-v4": 33600
+      },
+      "task_probabilities": {
+        "cwru-v4": 0.26428148279982805,
+        "cmapss-v4": 0.4230767026948432,
+        "tep-v4": 0.3126418145053287
+      }
+    },
+    "3407": {
+      "order": [
+        "A__shared_private_grouped_uv",
+        "A__lora1",
+        "A__lora16"
+      ],
+      "split_sha256": "20414d2d19fe7181e7fa207560c1c97c23fd1dc15567084a8070e7fc46cd7175",
+      "steps_per_epoch": 1822,
+      "train_sizes": {
+        "cwru-v4": 14043,
+        "cmapss-v4": 68934,
+        "tep-v4": 33600
+      },
+      "task_probabilities": {
+        "cwru-v4": 0.2642693684843366,
+        "cmapss-v4": 0.42319162491143014,
+        "tep-v4": 0.31253900660423334
+      }
+    },
+    "42": {
+      "order": [
+        "A__shared_private_grouped_uv",
+        "A__lora1",
+        "A__lora16"
+      ],
+      "split_sha256": "a298cdc8c0339d4608d5c52dc2878018b9cbdc8966b284ea962571b2b420a9f9",
+      "steps_per_epoch": 1815,
+      "train_sizes": {
+        "cwru-v4": 14036,
+        "cmapss-v4": 68497,
+        "tep-v4": 33600
+      },
+      "task_probabilities": {
+        "cwru-v4": 0.26442404936544517,
+        "cmapss-v4": 0.4226345094721649,
+        "tep-v4": 0.3129414411623898
+      }
+    }
+  },
+  "library_versions": {
+    "transformers": "4.41.2",
+    "peft": "0.10.0",
+    "torch": "2.6.0+cu124",
+    "numpy": "2.4.4",
+    "scikit-learn": "1.8.0",
+    "accelerate": "1.13.0",
+    "tokenizers": "0.19.1",
+    "sentencepiece": "0.2.1",
+    "safetensors": "0.7.0"
+  }
+}

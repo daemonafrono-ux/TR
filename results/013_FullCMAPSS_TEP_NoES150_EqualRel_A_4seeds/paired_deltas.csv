@@ -1,0 +1,4 @@
+seed,method,cmapss-full_rmse,cmapss-full_mae,cwru-v2_f1,tep_f1,tep_macro_recall,tep_fpr,best_epoch_100,best_epoch_150
+42,A__shared_private_grouped_uv,0.0,0.0,0.0,0.0,0.0,0.0,49,49
+42,A__lora1,0.0,0.0,0.0,0.0,0.0,0.0,58,58
+42,A__lora16,0.0,0.0,0.0,0.0,0.0,0.0,23,23
