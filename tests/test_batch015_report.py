@@ -16,7 +16,8 @@ SP, L1, L16, SHARED, R3 = METHODS = [
 ]
 TASKS = ["cwru-v4", "cmapss-full", "tep-v4"]
 SEEDS = ("7", "42", "3407", "2025")
-PARAMS = dict(zip(METHODS, [452928, 427776, 6510336, 443136, 264768]))
+CODED = "A__shared_private_grouped_uv_coded"
+PARAMS = dict(zip(METHODS + [CODED], [452928, 427776, 6510336, 443136, 264768, 452928]))
 
 
 class Batch015ReportTests(unittest.TestCase):
@@ -35,8 +36,16 @@ class Batch015ReportTests(unittest.TestCase):
             plan["seeds"][seed] = dict(order=METHODS, split_sha256=digest(manifest), steps_per_epoch=3)
         write(self.batch / "group_config.json", plan)
 
-    def complete(self, seed, method, rmse=16):
-        folder = self.batch / f"seed{seed}"
+    def extend(self, output=None):
+        plan = read(self.batch / "group_config.json")
+        plan["methods"].append(CODED)
+        plan["expected_runs"] = 24
+        for lane in plan["seeds"].values():
+            lane["order"].append(CODED)
+        write((output or self.batch) / "group_config.json", plan)
+
+    def complete(self, seed, method, rmse=16, queue=None):
+        folder = (queue or self.batch) / f"seed{seed}"
         run = folder / method
         (run / "checkpoints").mkdir(parents=True)
         cfg = dict(name=method, seed=int(seed), split_seed=int(seed), tasks=TASKS,
@@ -48,6 +57,8 @@ class Batch015ReportTests(unittest.TestCase):
             cfg.update(method="matrix_tr", sharing="ffn_cross", compute="grouped_uv",
                        tr_rank=3 if method == R3 else 4, task_layer_cores=False,
                        layer_routing="none" if method == SHARED else "shared_private")
+        if method == CODED:
+            cfg["ffn_closure_code"] = "stack_sign"
         write(run / "config.json", cfg)
         write(run / "validation_manifest.json", dict(seed=int(seed)))
         best = dict(epoch=40, step=120, score=.1, file="checkpoint-120.pt")
@@ -111,6 +122,74 @@ class Batch015ReportTests(unittest.TestCase):
         self.assertEqual(list(s["paired_aggregate"]), METHODS[1:])
         for method in (SHARED, R3):
             self.assertEqual(s["paired_aggregate"][method]["seeds"], list(map(int, SEEDS)))
+
+    def test_coding_pairs_only_common_seeds_and_uses_coded_minus_original(self):
+        self.complete(7, SP, 18)
+        self.assertEqual(summarize(self.batch)["completed_runs"], 1)
+        self.assertNotIn("编码 SP-TR4", (self.batch / "comparison.md").read_text())
+        self.extend()
+        self.complete(42, CODED, 20)
+        self.assertEqual(summarize(self.batch)["paired_deltas"], [])
+        self.complete(7, CODED, 12)
+        s = summarize(self.batch)
+        self.assertEqual((s["completed_runs"], s["expected_runs"]), (3, 24))
+        self.assertEqual(s["paired_aggregate"][SP]["seeds"], [7])
+        pair, = s["paired_deltas"]
+        self.assertEqual((pair["seed"], pair["method"], pair["baseline"]), (7, CODED, SP))
+        self.assertAlmostEqual(pair["test_relative_error"], -.05)
+        self.assertEqual(pair["tep-v4_acc"], -2)
+        self.assertIn("编码 SP-TR4 − Shared-Private TR4", (self.batch / "comparison.md").read_text())
+
+    def test_supplement_merges_results_and_preserves_live_original_report(self):
+        self.complete(7, SP, 18)
+        summarize(self.batch)
+        reports = ["summary.json", "per_seed.csv", "paired_deltas.csv", "comparison.md"]
+        original = {name: (self.batch / name).read_bytes() for name in reports}
+        coded = self.batch / "coded"
+        (coded / "seed7").mkdir(parents=True)
+        self.extend(coded)
+        self.assertEqual(summarize(self.batch)["expected_runs"], 24)
+        path = coded / "seed7/queue_status.json"
+        write(path, dict(gpu=3, active_jobs={}, completed=[], failed=[dict(method=CODED), dict(method=L1)]))
+        self.assertEqual(summarize(self.batch)["failed_runs"], 1)
+        write(path, dict(read(path), active_jobs={CODED: {"pid": 123}}))
+        self.assertEqual(summarize(self.batch)["failed_runs"], 0)
+        write(path, dict(read(path), active_jobs={}))
+        self.complete(7, CODED, 12, queue=coded)
+        s = summarize(self.batch)
+        self.assertEqual((s["completed_runs"], s["failed_runs"], s["expected_runs"]), (2, 0, 24))
+        self.assertEqual(s, read(coded / "summary.json"))
+        self.assertAlmostEqual(s["paired_aggregate"][SP]["test_relative_error"]["mean"], -.05)
+        for name, data in original.items():
+            self.assertEqual((self.batch / name).read_bytes(), data)
+            self.assertTrue((coded / name).is_file())
+
+    def test_extended_plan_complete(self):
+        self.extend()
+        for seed in SEEDS:
+            for method in METHODS + [CODED]:
+                self.complete(seed, method)
+        s = summarize(self.batch)
+        self.assertTrue(s["complete"])
+        self.assertEqual((s["completed_runs"], s["failed_runs"], len(s["paired_deltas"])), (24, 0, 20))
+        self.assertEqual(list(s["paired_aggregate"]), METHODS[1:] + [SP])
+        for values in s["paired_aggregate"].values():
+            self.assertEqual(values["seeds"], list(map(int, SEEDS)))
+
+    def test_reject_mislabelled_coding(self):
+        self.extend()
+        for seed, method, code in [(7, SP, "stack_sign"), (7, CODED, None), (42, CODED, "none"),
+                                    (3407, CODED, "unknown"), (2025, SP, "none")]:
+            path = self.complete(seed, method) / "config.json"
+            cfg = read(path)
+            if code is None:
+                del cfg["ffn_closure_code"]
+            else:
+                cfg["ffn_closure_code"] = code
+            write(path, cfg)
+        s = summarize(self.batch)
+        self.assertEqual((s["completed_runs"], s["failed_runs"], s["paired_deltas"]), (1, 4, []))
+        self.assertEqual(s["aggregate"][SP]["seeds"], [2025])
 
     def test_ablation_drift_and_wrong_test_split(self):
         for method, change in ((SHARED, dict(layer_routing="shared_private")), (R3, dict(tr_rank=4))):

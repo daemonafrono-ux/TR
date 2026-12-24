@@ -13,6 +13,8 @@ LORA_RANKS = {"lora16": 16, "lora8": 8, "lora4": 4, "lora1": 1}
 METHODS = (*LORA_RANKS, "matrix_tr", "block_tr", "sublayer_tr", "lstm")
 LSTM_TASKS = ("cwru-v2", "cmapss-v2", "psm-old")
 COMPUTE_MODES = ("dense", "uv", "grouped_uv", "icr_uv", "direct")
+FFN_CLOSURE_CODES = ("none", "stack_sign")
+TRAIN_PRECISIONS = ("fp32", "bf16")
 SELECTION_MODES = ("equal_relative", "worst_plus_mean")
 OUTPUT_MODES = ("text", "hybrid", "integer_text", "numeric_expectation")
 V4_TASKS = ("cwru-v4", "cmapss-v4", "tep-v4")
@@ -82,6 +84,8 @@ class Config:
     gpu: str | None = None
     name: str | None = None
     interim_test_epoch: int = 0
+    ffn_closure_code: str = "none"
+    train_precision: str = "fp32"
 
     def validate(self):
         if self.protocol != "tr-clean-v1":
@@ -92,6 +96,12 @@ class Config:
             raise ValueError("--task-layer-cores currently requires matrix_tr")
         if self.layer_routing not in ROUTING_MODES:
             raise ValueError(f"layer_routing must be one of {ROUTING_MODES}")
+        if self.ffn_closure_code not in FFN_CLOSURE_CODES:
+            raise ValueError(f"ffn_closure_code must be one of {FFN_CLOSURE_CODES}")
+        if self.ffn_closure_code == "stack_sign" and (
+                self.method != "matrix_tr" or self.sharing != "ffn_cross" or self.tr_rank != 4
+                or self.layer_routing != "shared_private" or self.compute != "grouped_uv"):
+            raise ValueError("stack_sign requires matrix_tr with ffn_cross, shared_private, grouped_uv and rank 4")
         if self.layer_routing == "sparse_routing" and self.compute != "grouped_uv":
             raise ValueError("sparse_routing requires --compute grouped_uv")
         if type(self.sparse_top_k) is not int or self.sparse_top_k < 1:
@@ -155,7 +165,9 @@ class Config:
         if self.sampling not in {"softmax_size", "proportional", "uniform", "exhaustive"}:
             raise ValueError("Unknown sampling policy")
         if self.device not in {"cuda", "cpu"}:
-            raise ValueError("Only single-device eager CPU/CUDA FP32 is supported")
+            raise ValueError("Only single-device eager CPU/CUDA is supported")
+        if self.train_precision not in TRAIN_PRECISIONS:
+            raise ValueError(f"train_precision must be one of {TRAIN_PRECISIONS}")
         if self.gpu is not None and ("," in self.gpu or not self.gpu):
             raise ValueError("Specify one GPU index or UUID, not a device list")
         for name in ("tr_rank", "batch_size", "eval_batch_size", "epochs", "patience", "keep_checkpoints", "prompt_length", "target_length"):
@@ -190,6 +202,10 @@ class Config:
             result.pop("initialization")
         if self.interim_test_epoch == 0:
             result.pop("interim_test_epoch")
+        if self.ffn_closure_code == "none":
+            result.pop("ffn_closure_code")
+        if self.train_precision == "fp32":
+            result.pop("train_precision")
         return result
 
 
@@ -198,7 +214,8 @@ def parse_config(argv=None):
     defaults = Config()
     choices = {"method": METHODS, "sharing": MATRIX_SHARING, "layer_routing": ROUTING_MODES,
                "block_sharing": ("separate", "block_cross"), "compute": COMPUTE_MODES,
-               "selection_mode": SELECTION_MODES,
+               "selection_mode": SELECTION_MODES, "ffn_closure_code": FFN_CLOSURE_CODES,
+               "train_precision": TRAIN_PRECISIONS,
                "output_mode": OUTPUT_MODES, "cross_kv_dropout": ("shared", "independent"),
                "sampling": ("softmax_size", "proportional", "uniform", "exhaustive"), "device": ("cuda", "cpu")}
     for name, value in asdict(defaults).items():

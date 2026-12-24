@@ -14,8 +14,9 @@ V4 = "014_DataV4_NoES100_EqualRel_A_4seeds"
 SOURCES = {"cwru-v4": V4, "cmapss-full": FULL, "tep-v4": V4}
 TEST_SIZES = {"cwru-v4": 3611, "cmapss-full": 707, "tep-v4": 42000}
 GPUS = {"7": 3, "2025": 4, "3407": 5, "42": 6}
-METHODS = {"A__shared_private_grouped_uv", "A__lora1", "A__lora16",
-           "A__ffn_cross_grouped_uv", "A__shared_private_grouped_uv_r3"}
+SP = "A__shared_private_grouped_uv"
+CODED = "A__shared_private_grouped_uv_coded"
+METHODS = [SP, "A__lora1", "A__lora16", "A__ffn_cross_grouped_uv", "A__shared_private_grouped_uv_r3"]
 
 
 def read(path):
@@ -102,21 +103,33 @@ def check_fold(folder, task, seed, actual, source):
 
 def verify(batch):
     batch = Path(batch).absolute()
-    plan = plan_at(batch)
+    extended = (batch / "coded/group_config.json").is_file()
+    plan = plan_at(batch / "coded" if extended else batch)
+    methods = [*METHODS, CODED] if extended else METHODS
+    original = plan_at(batch) if extended else plan
     root = Path(plan["data_root"])
     refs = {name: plan_at(batch.parent / name) for name in (FULL, V4)}
     require(plan["tasks"] == list(SOURCES) and plan["test_sizes"] == TEST_SIZES
-            and set(plan["seeds"]) == set(GPUS) and set(plan["methods"]) == METHODS
-            and plan["expected_runs"] == 20 and plan["epochs"] == 100
+            and set(plan["seeds"]) == set(GPUS) and plan["methods"] == methods
+            and plan["expected_runs"] == len(methods) * len(GPUS) and plan["epochs"] == 100
+            and plan["concurrency_per_gpu"] == 5
             and plan["selection_rul_reference"] == 0, "Unexpected 015 experiment design")
     results = {}
     for seed, gpu in GPUS.items():
         lane = plan["seeds"][seed]
         tasks = split_at(batch, plan, seed)
         parent = {name: split_at(batch.parent / name, ref, seed) for name, ref in refs.items()}
-        require(set(tasks) == set(SOURCES) and set(lane["commands"]) == METHODS
+        require(set(tasks) == set(SOURCES) and set(lane["commands"]) == set(methods)
                 and lane["gpu"] == gpu and lane["gpu_uuid"] == refs[V4]["seeds"][seed]["gpu_uuid"],
                 f"Unexpected tasks, methods or GPU for seed{seed}")
+        if extended:
+            commands = original["seeds"][seed]["commands"]
+            coded = list(commands[SP])
+            coded[2] = str(batch / "runtime_coded/train.py")
+            coded[coded.index("--name") + 1] = CODED
+            coded.extend(["--ffn-closure-code", "stack_sign"])
+            require(lane["commands"] == {**commands, CODED: coded},
+                    f"Extended 015 command drift for seed{seed}")
         for task, name in SOURCES.items():
             source = parent[name][task]
             if not results:

@@ -13,7 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 import batch014_report
-from batch015_report import METHODS, TASKS, TEST_SIZES, SP, SHARED, R3, summarize
+from batch015_report import LEGACY_METHODS as METHODS, TASKS, TEST_SIZES, SP, SHARED, R3, summarize
 import run_batch010_v2_outputs as queue
 from run_batch014_v4 import BATCH as REFERENCE, REFERENCE as FULL, GPUS, METHODS as ORIGINALS
 from run_data_v2_comparison import ROOT, now, read, write
@@ -108,7 +108,7 @@ def freeze(stage, ref):
         if digest(path) != sha:
             raise ValueError(f"Modified 014 runtime: {rel}")
         files[rel] = path
-    for rel in ("run_batch015_full.py", "batch015_report.py", "scripts/verify_batch015.py",
+    for rel in ("run_batch015_full.py", "run_batch015_coded.py", "batch015_report.py", "scripts/verify_batch015.py",
                 "scripts/smoke_015.py"):
         files[rel] = ROOT / rel
     files["README.md"] = ROOT / "docs/BATCH015.md"
@@ -225,7 +225,7 @@ def prepare(batch):
     print(f"Checked {len(checks)} commands in {batch}")
 
 
-def verify(batch):
+def verify_base(batch):
     plan = read(batch / "group_config.json")
     ref = Path(plan["reference_batch"])
     if (digest(batch / "group_config.json") != read(batch / "group_config.sha256.json")["sha256"]
@@ -253,7 +253,15 @@ def verify(batch):
                 or st["gpu"] != GPUS[seed] or st["gpu"] != lane["gpu"] or st["gpu_uuid"] != lane["gpu_uuid"]
                 or lane["gpu_uuid"] != old["gpu_uuid"] or cmds != lane["commands"]):
             raise ValueError(f"015 queue mismatch for seed {seed}")
+    return plan
+
+
+def verify(batch):
     from scripts.verify_batch015 import verify as verify_data
+    plan = verify_base(batch)
+    if (batch / "coded/group_config.json").is_file():
+        from run_batch015_coded import verify_extension
+        plan = verify_extension(batch, plan)
     verify_data(batch)
     return plan
 
@@ -404,7 +412,10 @@ def run(batch, resume):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not Path(__file__).samefile(batch / "runtime/run_batch015_full.py"):
             raise ValueError("Run the frozen 015 launcher")
-        plan = verify(batch)
+        # The original queue must never dispatch the separately locked add-on.
+        plan = verify_base(batch)
+        from scripts.verify_batch015 import verify as verify_data
+        verify_data(batch)
         return queue.schedule(batch, plan, resume=resume, dispatch=dispatchable, report=summarize)
 
 
@@ -427,8 +438,14 @@ def main():
     else:
         for seed in GPUS:
             st = read(batch / f"seed{seed}/queue_status.json")
-            print(f"GPU{st['gpu']} seed{seed} {st['status']} active={list(st['active_jobs'])} "
-                  f"done={len(st['completed'])} failed={len(st['failed'])}")
+            states = [st]
+            extra = batch / f"coded/seed{seed}/queue_status.json"
+            if extra.exists():
+                states.append(read(extra))
+            active = [m for state in states for m in state["active_jobs"]]
+            pending = [m for state in states for m in queue.unfinished(state)]
+            print(f"GPU{st['gpu']} seed{seed} active={active} pending={pending} "
+                  f"done={sum(len(s['completed']) for s in states)} failed={sum(len(s['failed']) for s in states)}")
 
 
 if __name__ == "__main__":

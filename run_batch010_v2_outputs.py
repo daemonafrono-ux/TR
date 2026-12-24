@@ -289,7 +289,10 @@ def finish(batch, plan, st, name, returncode):
     seed = st["seed"]
     job = st["active_jobs"].pop(name)
     job.update(method=name, ended=now(), returncode=returncode)
-    dirs = (batch / f"seed{seed}").glob(f"[0-9]*_{name}_seed{seed}_*")
+    # An appended queue may keep its own state while writing runs into the
+    # original batch's seed directories.
+    root = Path(plan.get("result_root", batch))
+    dirs = (root / f"seed{seed}").glob(f"[0-9]*_{name}_seed{seed}_*")
     last = max(dirs, key=lambda d: int(d.name.split("_", 1)[0]), default=None)
     try:
         if last is None or returncode not in (0, None):
@@ -317,10 +320,11 @@ def finish(batch, plan, st, name, returncode):
     sync_state(batch, st)
 
 
-def live_job(batch, pid):
+def live_job(batch, pid, trainer=None):
     """Check identity as well as PID before adopting a child after a restart."""
     try:
-        return os.fsencode(str(batch / "runtime/train.py")) in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        path = trainer or batch / "runtime/train.py"
+        return os.fsencode(path) in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
     except (FileNotFoundError, ProcessLookupError, PermissionError):
         return False
 
@@ -337,7 +341,7 @@ def schedule(batch, plan, resume=False, *, dispatch=dispatchable, report=summari
             st.setdefault("previous_failures", []).extend(st["failed"])
             st["failed"] = []
         for name, job in list(st["active_jobs"].items()):
-            if live_job(batch, job["pid"]):
+            if live_job(batch, job["pid"], plan.get("trainer")):
                 last_launch[st["seed"]] = time.monotonic()
             else:
                 finish(batch, plan, st, name, None)
@@ -353,7 +357,7 @@ def schedule(batch, plan, resume=False, *, dispatch=dispatchable, report=summari
             for name, job in list(st["active_jobs"].items()):
                 proc = children.get(job["pid"])
                 code = proc.poll() if proc is not None else None
-                if code is None and (proc is not None or live_job(batch, job["pid"])):
+                if code is None and (proc is not None or live_job(batch, job["pid"], plan.get("trainer"))):
                     continue
                 children.pop(job["pid"], None)
                 finish(batch, plan, st, name, code)

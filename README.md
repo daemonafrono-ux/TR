@@ -2,7 +2,7 @@
 
 [实验结果索引](results/README.md) · [010 输出方式对比](results/010_DataV2_NoES100_EqualRel_AC_4seeds/comparison.md) · [010 适配器对比](results/010_DataV2_NoES100_EqualRel_AC_4seeds/A_TR_ranks/comparison.md)
 
-[014 数据处理和训练](scripts/data-v4/README.md) · [015 五种方法及运行说明](docs/BATCH015.md)
+[014 数据处理和训练](scripts/data-v4/README.md) · [015 五种方法及运行说明](docs/BATCH015.md) · [016 混合精度、短提示与调度](docs/BATCH016.md)
 
 独立于历史项目 `TensorRing` 的干净实验框架。本项目仅复用准备好的数据集与预训练 T5-base 权重资产，**不复用**旧项目的 Python 模块、Trainer 子类、内置依赖、实验调度脚本或历史结果。
 
@@ -41,7 +41,7 @@
 python -m pip install -r requirements.txt
 ```
 
-框架固定采用单设备 eager FP32 模式，刻意不暴露混合精度、分布式训练、梯度检查点与 `torch.compile`，以保证各方法对比口径完全一致。
+框架默认采用单设备 eager FP32。016 使用 `--train-precision bf16 --prompt-length 24`，训练前向采用混合精度，验证与测试使用 FP32。各组内的精度和提示词长度保持一致。
 
 ## 适配方法与分组定义
 
@@ -93,7 +93,7 @@ ICR 无法复用 Block 级输入（各层输入 $H_l$ 不同），因此 `--meth
 
 - **默认任务与批大小**：`cwru` + `cmapss`（FD001）+ `psm`，使用完整预处理数据，训练 `batch_size=64` / 验证与测试 `eval_batch_size=128`。
 - **任务扩展**：支持 `--tasks cwru xjtu-sy psm`（历史 XJTU 数据），以及 `--data-root data/full-cmapss --tasks cwru-12k-4 cmapss-full psm-old`（全量 C-MAPSS + 12k 4 分类 CWRU + 原 PSM）。训练过程不做隐式下载或原地重处理。
-- **输入表示**：数值窗口 `[B, T, 28]` 经可训练 `Linear(28, 768)` 映射后拼接在任务提示词嵌入**之前**；文本提示词按旧口径补齐至长度 128。
+- 数值窗口 `[B, T, 28]` 经可训练 `Linear(28, 768)` 映射后拼接在任务提示词嵌入**之前**。文本提示词默认补齐至长度 128，016 补齐至 24。
 - **混合输出模式（`--output-mode hybrid`，默认）**：分类任务（CWRU/PSM）使用 T5 文本交叉熵；RUL 回归任务（C-MAPSS/XJTU）使用单个固定 Decoder 查询向量 + 线性回归头 + Sigmoid 输出 + 归一化 MSE（缩放系数：C-MAPSS 为 125，XJTU 为 100，`--regression-weight 1`）。
 - **纯文本模式（`--output-mode text`）**：全部任务走 T5 生成；显式 `--target-length 6`，标签超长直接报错而非静默截断；解码采用贪心搜索，最大长度 10。
 - **模型与优化器**：冻结预训练 T5-base，`adapter_dropout=0.1`，TR 默认 `rank=4, scale=1`，LoRA16 默认 `alpha=32`。公共任务头使用独立于适配方法的确定性初始化器。优化器为 AdamW（`lr=3e-4`、`weight_decay=0.01` 且排除 bias/LayerNorm、`betas=(0.9, 0.999)`、`eps=1e-8`、梯度裁剪 `1.0`、线性学习率调度、`warmup_ratio=0.1`、无梯度累积）。

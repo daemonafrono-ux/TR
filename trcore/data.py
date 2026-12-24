@@ -619,8 +619,14 @@ class Collator:
         self.tokenizer, self.config = tokenizer, config
         if config.method == "lstm":
             return
-        self.prompts = {task: tokenizer(PROMPTS[task], padding="max_length", max_length=config.prompt_length,
-                                       truncation=True, return_tensors="pt") for task in config.tasks}
+        self.prompts = {}
+        for task in config.tasks:
+            prompt = tokenizer(PROMPTS[task], padding="max_length", max_length=config.prompt_length,
+                               truncation=config.train_precision == "fp32", return_tensors="pt")
+            length = prompt["input_ids"].shape[-1]
+            if length > config.prompt_length:
+                raise ValueError(f"{task} prompt needs {length} tokens, exceeds --prompt-length {config.prompt_length}")
+            self.prompts[task] = prompt
 
     def __call__(self, rows):
         tasks = {row["task"] for row in rows}

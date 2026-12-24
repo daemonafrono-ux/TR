@@ -1,7 +1,7 @@
 """Plain PyTorch loop: no Trainer inheritance, hidden callbacks or global task ID."""
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import json
 import math
@@ -71,9 +71,23 @@ def select_device(config):
     return device
 
 
-def device_info(device):
+def training_autocast(device, train_precision):
+    """Scope BF16 to the forward pass and loss, keeping parameters and AdamW in FP32."""
+    if train_precision == "fp32":
+        return nullcontext()
+    if train_precision != "bf16":
+        raise ValueError(f"Unsupported train_precision {train_precision!r}")
+    if device.type == "cuda" and not torch.cuda.is_bf16_supported(including_emulation=False):
+        raise RuntimeError("--train-precision bf16 requires native CUDA BF16 support on the selected GPU")
+    return torch.autocast(device_type=device.type, dtype=torch.bfloat16)
+
+
+def device_info(device, train_precision="fp32"):
     info = {"device": str(device), "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
             "precision": "float32", "tf32": False, "pid": os.getpid()}
+    if train_precision == "bf16":
+        info.update(precision="bf16_mixed", train_precision="bf16", eval_precision="fp32",
+                    parameter_dtype="float32", optimizer_dtype="float32")
     if os.environ.get("TR_CUDA_MEMORY_FRACTION"):
         info["TR_CUDA_MEMORY_FRACTION"] = float(os.environ["TR_CUDA_MEMORY_FRACTION"])
     if os.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
@@ -261,7 +275,7 @@ def preserve_training_state(model, device):
             synchronize(device)
 
 
-def profile_compute(model, datasets, collator, device, batch_size, teacher=None):
+def profile_compute(model, datasets, collator, device, batch_size, teacher=None, train_precision="fp32"):
     """Optional supported-operator FLOPs, not a hardware FLOPs estimate."""
     profiles = {}
     was_training = model.training
@@ -273,10 +287,9 @@ def profile_compute(model, datasets, collator, device, batch_size, teacher=None)
             batch = to_device(batch, device)
             model.zero_grad(set_to_none=True)
             with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], with_flops=True) as profile:
-                if teacher is None:
-                    model(batch)["loss"].backward()
-                else:
-                    teacher.step_loss(model, batch, 0)[0].backward()
+                with training_autocast(device, train_precision):
+                    loss = model(batch)["loss"] if teacher is None else teacher.step_loss(model, batch, 0)[0]
+                loss.backward()
             profiles[task] = {"supported_forward_backward_flops": sum(e.flops for e in profile.key_averages()),
                               "batch_size": batch_size, "series_shape": list(batch["series"].shape)}
     model.zero_grad(set_to_none=True)
@@ -291,7 +304,8 @@ def train(config, run):
     started = time.perf_counter()
     seed_everything(config.seed)
     device = select_device(config)
-    info = device_info(device)
+    train_amp = training_autocast(device, config.train_precision)
+    info = device_info(device, config.train_precision)
     write_json(run / "device.json", info)
     print(json.dumps(info, indent=2), flush=True)
     datasets, manifest, classes, input_dim = load_data(config)
@@ -332,8 +346,9 @@ def train(config, run):
                       "adapter_sites": model.adapter_report["site_count"]}, indent=2), flush=True)
     teacher = MeanTeacher(model, config, tokenizer.pad_token_id) if config.teacher else None
     if config.profile_flops:
-        profile_args = {"teacher": teacher} if teacher is not None else {}
-        write_json(run / "compute_profile.json", profile_compute(model, datasets["train"], collator, device, config.batch_size, **profile_args))
+        write_json(run / "compute_profile.json", profile_compute(
+            model, datasets["train"], collator, device, config.batch_size,
+            teacher=teacher, train_precision=config.train_precision))
     # Match the historical AdamW decay exclusions for biases and normalization.
     no_decay = {id(p) for module in model.modules() if isinstance(module, nn_layer_norm_types())
                 for p in module.parameters(recurse=False)}
@@ -412,11 +427,12 @@ def train(config, run):
             task = batch["task"]
             batch = to_device(batch, device)
             optimizer.zero_grad(set_to_none=True)
-            if teacher is None:
-                output = model(batch)
-                loss = output["loss"]
-            else:
-                loss, supervised, consistency, _ = teacher.step_loss(model, batch, step)
+            with train_amp:
+                if teacher is None:
+                    output = model(batch)
+                    loss = output["loss"]
+                else:
+                    loss, supervised, consistency, _ = teacher.step_loss(model, batch, step)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Nonfinite train loss: epoch={epoch}, step={step}, task={task}")
             loss.backward()

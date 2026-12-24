@@ -1,6 +1,7 @@
 """Three-core TR parameters, structural grouping and explicit forward execution.
 
-W[l,i,o] = sum(a,b,c) L[a,l,b] I[b,i,c] O[c,o,a].
+W[l,i,o] = sum(a,b,c) L[a,l,b] I[b,i,c] d[l,c] O[c,o,a].
+The closure signs d are all +1 unless stack coding is enabled for the FFN.
 Compute modes change contraction order, never parameters or adapter placement.
 """
 
@@ -13,6 +14,14 @@ from torch.nn import functional as F
 
 from .config import LORA_RANKS
 from .layer_routing import SparseBlockRouter, build_layer_router
+
+
+STACK_SIGNS = {"encoder": (1, 1, 1, 1), "decoder": (1, 1, -1, -1)}
+
+
+def _input_core(group, index):
+    signs = getattr(group, "closure_signs", None)
+    return group.g_in if signs is None else group.g_in * signs[index]
 
 
 class TRGroup(nn.Module):
@@ -58,12 +67,13 @@ class TRGroup(nn.Module):
 
     def weight(self, index, task=None, context=None):
         core = self.layer_slice(index, task, context)
+        g_in = _input_core(self, index)
         if core.ndim == 3:
-            return torch.einsum("nab,bic,coa->nio", core, self.g_in, self.g_out)
-        return torch.einsum("ab,bic,coa->io", core, self.g_in, self.g_out)
+            return torch.einsum("nab,bic,coa->nio", core, g_in, self.g_out)
+        return torch.einsum("ab,bic,coa->io", core, g_in, self.g_out)
 
     def factors(self, index, task=None):
-        u = torch.einsum("ab,bic->iac", self.layer_slice(index, task), self.g_in)
+        u = torch.einsum("ab,bic->iac", self.layer_slice(index, task), _input_core(self, index))
         return u.reshape(self.inputs, self.rank**2), self.output_factor()
 
     def input_factor(self):
@@ -212,7 +222,7 @@ class Execution:
         if mode == "dense":
             return x @ group.weight(index, self.task)
         if mode == "direct":
-            z = torch.einsum("...i,bic->...bc", x, group.g_in)
+            z = torch.einsum("...i,bic->...bc", x, _input_core(group, index))
             h = torch.einsum("ab,...bc->...ac", group.layer_slice(index, self.task), z)
             return torch.einsum("...ac,coa->...o", h, group.g_out)
         if mode in {"grouped_uv", "icr_uv"}:
@@ -224,8 +234,12 @@ class Execution:
                     core = core.index_select(1, route.indices)
                     if route.gates is not None:
                         core = core * route.gates[None, :, None]
-                return torch.einsum("alb,bic->liac", core, group.g_in).reshape(
-                    core.shape[1], group.inputs, group.rank**2)
+                u = torch.einsum("alb,bic->liac", core, group.g_in)
+                signs = getattr(group, "closure_signs", None)
+                if signs is not None:
+                    # Sign the shared I–O bond c before flattening (a,c). V stays shared.
+                    u = u * signs.to(dtype=u.dtype)[:, None, None, :]
+                return u.reshape(core.shape[1], group.inputs, group.rank**2)
 
             row = route.slots[index] if route is not None else index
             u = self.cached(("grouped_u", adapter.group_name), factors)[row]
@@ -405,6 +419,9 @@ def install_adapters(backbone, config, execution):
               "routing_balance_weight": config.routing_balance_weight,
               "routing_use_fft": config.routing_use_fft,
               "groups": [], "site_count": sum(map(len, members.values()))}
+    if config.ffn_closure_code == "stack_sign":
+        report["ffn_closure_code"] = config.ffn_closure_code
+        report["ffn_closure_signs"] = {stack: list(signs) for stack, signs in STACK_SIGNS.items()}
     for key, entries in members.items():
         entries.sort(key=lambda entry: entry[0])
         shapes = {(entry[4], entry[5]) for entry in entries}
@@ -417,6 +434,9 @@ def install_adapters(backbone, config, execution):
                         layer_routing=group_routing, routing_bank_size=config.routing_bank_size,
                         routing_temperature=config.routing_temperature,
                         routing_context_dim=config.routing_context_dim)
+        if config.ffn_closure_code == "stack_sign" and key in ("ffn__wi", "ffn__wo"):
+            signs = [STACK_SIGNS[entry[3].split(".", 1)[0]] for entry in entries]
+            group.register_buffer("closure_signs", group.g_in.new_tensor(signs), persistent=False)
         if sparse:
             # Entries sort by encoder self, decoder self, decoder cross and then depth.
             # Decoder self and cross must use exactly the same block decisions.

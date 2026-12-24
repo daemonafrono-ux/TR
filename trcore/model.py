@@ -49,6 +49,8 @@ def dependency_info():
 
 def numeric_rul_output(logits, targets, values):
     # Only the CE target is discretized. Predictions and metric targets stay continuous.
+    if logits.dtype == torch.bfloat16:
+        logits = logits.float()
     predictions = (logits.softmax(dim=-1) * values).sum(dim=-1)
     nearest = (targets[:, None] - values).abs().argmin(dim=-1)
     return {"loss": F.cross_entropy(logits, nearest), "predictions": predictions}
