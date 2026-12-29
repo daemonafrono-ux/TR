@@ -10,7 +10,7 @@ from sklearn.model_selection import train_test_split
 import torch
 from torch.utils.data import Dataset, Sampler
 
-from .config import CMAPSS_TASKS, PSM_TASKS, ROOT, V4_TASKS
+from .config import CMAPSS_TASKS, PSM_TASKS, ROOT, SERIES_ONLY, V4_TASKS
 
 PROMPTS = {
     "cwru": "Diagnose the fault based on the vibration signal: ",
@@ -617,9 +617,12 @@ class TaskBatchSampler(Sampler):
 class Collator:
     def __init__(self, tokenizer, config):
         self.tokenizer, self.config = tokenizer, config
-        if config.method == "lstm":
+        if config.method in SERIES_ONLY:
             return
         self.prompts = {}
+        if config.prompt_length == 0:
+            # Even an empty string can yield an EOS token.
+            return
         for task in config.tasks:
             prompt = tokenizer(PROMPTS[task], padding="max_length", max_length=config.prompt_length,
                                truncation=config.train_precision == "fp32", return_tensors="pt")
@@ -636,11 +639,12 @@ class Collator:
         targets = torch.tensor([row["target"] for row in rows], dtype=torch.float32)
         batch = {"task": task, "series": torch.from_numpy(np.stack([row["series"] for row in rows])),
                  "targets": targets, "indices": [row["index"] for row in rows]}
-        if self.config.method == "lstm":
+        if self.config.method in SERIES_ONLY:
             return batch
-        prompt = self.prompts[task]
-        batch["input_ids"] = prompt["input_ids"].repeat(len(rows), 1)
-        batch["attention_mask"] = prompt["attention_mask"].repeat(len(rows), 1)
+        if self.prompts:
+            prompt = self.prompts[task]
+            batch["input_ids"] = prompt["input_ids"].repeat(len(rows), 1)
+            batch["attention_mask"] = prompt["attention_mask"].repeat(len(rows), 1)
         mode = self.config.output_mode
         if (mode == "hybrid" and task in RUL_SCALES) or (mode == "numeric_expectation" and task in CMAPSS_TASKS):
             return batch

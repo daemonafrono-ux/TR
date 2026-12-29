@@ -18,7 +18,7 @@ import torch
 from torch.utils.data import ConcatDataset, DataLoader
 from transformers import get_linear_schedule_with_warmup
 
-from .config import ROOT
+from .config import ROOT, SERIES_ONLY
 from .data import Collator, TaskBatchSampler, digest, load_data
 from .layer_routing import export_routing_diagnostics, reset_routing_stats
 from .metrics import EarlyStop, compute_rul_references, selection_score, task_metrics
@@ -97,7 +97,8 @@ def device_info(device, train_precision="fp32"):
         info.update(name=prop.name, total_memory_gib=prop.total_memory / 1024**3)
         try:
             info["nvidia_smi"] = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu", "--format=csv"],
+                ["nvidia-smi", "-i", os.environ.get("CUDA_VISIBLE_DEVICES") or str(prop.uuid),
+                 "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu", "--format=csv"],
                 text=True, timeout=10).strip()
         except (OSError, subprocess.SubprocessError) as error:
             info["nvidia_smi_error"] = str(error)
@@ -152,7 +153,7 @@ def snapshot(run):
 
 
 def model_fingerprint(config):
-    if config.method == "lstm":
+    if config.method in SERIES_ONLY:
         return {}  # Trained from scratch, no pretrained files to hash.
     folder = Path(config.model_path)
     files = [folder / "config.json", folder / "spiece.model"]
@@ -301,6 +302,9 @@ def profile_compute(model, datasets, collator, device, batch_size, teacher=None,
 
 
 def train(config, run):
+    if config.method == "small_xgboost":
+        from .small_xgb import train as train_xgboost
+        return train_xgboost(config, run)
     started = time.perf_counter()
     seed_everything(config.seed)
     device = select_device(config)
@@ -346,9 +350,20 @@ def train(config, run):
                       "adapter_sites": model.adapter_report["site_count"]}, indent=2), flush=True)
     teacher = MeanTeacher(model, config, tokenizer.pad_token_id) if config.teacher else None
     if config.profile_flops:
-        write_json(run / "compute_profile.json", profile_compute(
+        profile = profile_compute(
             model, datasets["train"], collator, device, config.batch_size,
-            teacher=teacher, train_precision=config.train_precision))
+            teacher=teacher, train_precision=config.train_precision)
+        if config.dpcc:
+            profile["scope"] += " DPCC reference batches and compensation are excluded."
+        write_json(run / "compute_profile.json", profile)
+    dpcc = None
+    if config.dpcc:
+        from .dpcc import DPCC
+        from .dpcc_reference import DPCCReferences
+
+        dpcc = DPCC(model, config.tasks)
+        refs = DPCCReferences(config, datasets["train"])
+        logged_correction = False
     # Match the historical AdamW decay exclusions for biases and normalization.
     no_decay = {id(p) for module in model.modules() if isinstance(module, nn_layer_norm_types())
                 for p in module.parameters(recurse=False)}
@@ -407,6 +422,9 @@ def train(config, run):
                 summary["timing_scope"] += " Training loop time excludes the interim test, total elapsed time includes it."
         if teacher is not None:
             summary["teacher"] = teacher.summary()
+        if dpcc is not None:
+            summary["dpcc"] = records[-1]["dpcc"]
+            summary["timing_scope"] += " DPCC references and corrections are included in training time."
         write_json(target / "experiment_summary.json", summary)
         write_json(target / "progress.json", {"status": "completed", "epochs_completed": len(records),
                                            "optimizer_steps": step, "best": best})
@@ -427,6 +445,10 @@ def train(config, run):
             task = batch["task"]
             batch = to_device(batch, device)
             optimizer.zero_grad(set_to_none=True)
+            if dpcc is not None and step % refs.refresh_interval == 0:
+                refs.refresh(dpcc, model, collator, device)
+                if step == 0:
+                    write_json(run / "dpcc.json", refs.diagnostics(dpcc, warmup))
             with train_amp:
                 if teacher is None:
                     output = model(batch)
@@ -437,7 +459,18 @@ def train(config, run):
                 raise FloatingPointError(f"Nonfinite train loss: epoch={epoch}, step={step}, task={task}")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm, error_if_nonfinite=True)
+            # 'step' counts completed updates. The first correction follows
+            # the first post-warmup AdamW update, including its weight decay.
+            compensate = dpcc is not None and step >= warmup
+            if compensate:
+                dpcc.before_step()
             optimizer.step()
+            if compensate:
+                dpcc.after_step(task)
+                if not logged_correction and (step - warmup) % refs.refresh_interval == 0:
+                    stats = refs.diagnostics(dpcc, warmup)
+                    logged_correction = stats["first_correction_global_step"] is not None
+                    write_json(run / "dpcc.json", stats)
             if teacher is not None:
                 teacher.update(model)
                 supervised_losses[task] += float(supervised.detach())
@@ -468,6 +501,9 @@ def train(config, run):
         if teacher is not None:
             record["task_supervised_losses"] = {t: supervised_losses[t] / counts[t] for t in counts}
             record["task_consistency_losses"] = {t: consistency_losses[t] / counts[t] for t in counts}
+        if dpcc is not None:
+            record["dpcc"] = refs.diagnostics(dpcc, warmup)
+            write_json(run / "dpcc.json", record["dpcc"])
         records.append(record)
         write_json(run / "progress.json", {"status": "running", "last_epoch": record, "best": checkpoints.records[0]})
         if epoch == config.interim_test_epoch:

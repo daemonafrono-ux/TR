@@ -10,7 +10,11 @@ from .layer_routing import ROUTING_MODES
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX_SHARING = ("separate", "ffn_cross", "self_attn_cross", "attn_cross")
 LORA_RANKS = {"lora16": 16, "lora8": 8, "lora4": 4, "lora1": 1}
-METHODS = (*LORA_RANKS, "matrix_tr", "block_tr", "sublayer_tr", "lstm")
+SMALL_METHODS = ("small_1dcnn", "small_cnn", "small_lstm", "small_transformer",
+                 "small_ipo_vit", "small_mlp", "small_stat_mlp")
+SMALL_TASKS = ("cwru-v4", "cmapss-full", "tep-v4")
+SERIES_ONLY = ("lstm", *SMALL_METHODS, "small_xgboost")
+METHODS = (*LORA_RANKS, "matrix_tr", "block_tr", "sublayer_tr", *SERIES_ONLY)
 LSTM_TASKS = ("cwru-v2", "cmapss-v2", "psm-old")
 COMPUTE_MODES = ("dense", "uv", "grouped_uv", "icr_uv", "direct")
 FFN_CLOSURE_CODES = ("none", "stack_sign")
@@ -86,6 +90,7 @@ class Config:
     interim_test_epoch: int = 0
     ffn_closure_code: str = "none"
     train_precision: str = "fp32"
+    dpcc: bool = False
 
     def validate(self):
         if self.protocol != "tr-clean-v1":
@@ -102,6 +107,15 @@ class Config:
                 self.method != "matrix_tr" or self.sharing != "ffn_cross" or self.tr_rank != 4
                 or self.layer_routing != "shared_private" or self.compute != "grouped_uv"):
             raise ValueError("stack_sign requires matrix_tr with ffn_cross, shared_private, grouped_uv and rank 4")
+        if type(self.dpcc) is not bool:
+            raise ValueError("dpcc must be a boolean")
+        if self.dpcc and (
+                self.method != "matrix_tr" or self.sharing != "ffn_cross" or self.tr_rank != 4
+                or self.layer_routing != "shared_private" or self.compute != "grouped_uv"
+                or self.ffn_closure_code != "none" or self.teacher or self.output_mode != "numeric_expectation"
+                or tuple(self.tasks) != ("cwru-v4", "cmapss-full", "tep-v4")):
+            raise ValueError("--dpcc requires uncoded SP-TR4 with ffn_cross, grouped_uv, numeric_expectation "
+                             "and the 016 tasks (cwru-v4, cmapss-full, tep-v4) without a teacher")
         if self.layer_routing == "sparse_routing" and self.compute != "grouped_uv":
             raise ValueError("sparse_routing requires --compute grouped_uv")
         if type(self.sparse_top_k) is not int or self.sparse_top_k < 1:
@@ -146,6 +160,14 @@ class Config:
                 raise ValueError(f"lstm requires Batch 010 tasks {LSTM_TASKS} and numeric_expectation")
             if self.teacher:
                 raise ValueError("lstm does not support Mean Teacher")
+        if self.method in SMALL_METHODS or self.method == "small_xgboost":
+            if tuple(self.tasks) != SMALL_TASKS or self.output_mode != "numeric_expectation":
+                raise ValueError(f"Batch 016 small models require {SMALL_TASKS} and numeric_expectation")
+            if self.prompt_length != 0 or self.teacher:
+                raise ValueError("Small models require --prompt-length 0 and no teacher")
+        if self.method == "small_xgboost" and (self.device != "cpu" or self.train_precision != "fp32"
+                or self.gpu is not None or self.initialization or self.interim_test_epoch):
+            raise ValueError("Joint XGBoost requires CPU, FP32 and a fresh run")
         if "psm-grouped" in self.tasks and len(set(self.tasks).intersection(PSM_TASKS)) > 1:
             raise ValueError("Mixing psm-grouped with another PSM version can expose held-out timestamps")
         for task in set(self.tasks).intersection(V4_TASKS):
@@ -170,7 +192,9 @@ class Config:
             raise ValueError(f"train_precision must be one of {TRAIN_PRECISIONS}")
         if self.gpu is not None and ("," in self.gpu or not self.gpu):
             raise ValueError("Specify one GPU index or UUID, not a device list")
-        for name in ("tr_rank", "batch_size", "eval_batch_size", "epochs", "patience", "keep_checkpoints", "prompt_length", "target_length"):
+        if type(self.prompt_length) is not int or self.prompt_length < 0:
+            raise ValueError("prompt_length must be a nonnegative integer")
+        for name in ("tr_rank", "batch_size", "eval_batch_size", "epochs", "patience", "keep_checkpoints", "target_length"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
         if type(self.interim_test_epoch) is not int or not 0 <= self.interim_test_epoch < self.epochs:
@@ -206,6 +230,8 @@ class Config:
             result.pop("ffn_closure_code")
         if self.train_precision == "fp32":
             result.pop("train_precision")
+        if not self.dpcc:
+            result.pop("dpcc")
         return result
 
 
@@ -230,6 +256,8 @@ def parse_config(argv=None):
             kwargs["type"] = int if name in {"split_seed", "lora_alpha"} else type(value) if value is not None else str
         if name in choices:
             kwargs["choices"] = choices[name]
+        if name == "prompt_length":
+            kwargs["help"] = "Encoder prompt length in tokens. Set to 0 to encode only the time series."
         parser.add_argument("--" + name.replace("_", "-"), **kwargs)
     parser.add_argument("--dry-run", action="store_true")
     args = vars(parser.parse_args(argv))

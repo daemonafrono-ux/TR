@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import traceback
 
-from trcore.config import parse_config
+from trcore.config import SERIES_ONLY, parse_config
 
 
 def main():
@@ -17,7 +17,7 @@ def main():
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
     if dry_run:
         print(json.dumps(config.to_dict(), indent=2))
-        model_files = [] if config.method == "lstm" else [Path(config.model_path) / "config.json"]
+        model_files = [] if config.method in SERIES_ONLY else [Path(config.model_path) / "config.json"]
         missing = [str(path) for path in model_files +
                    [Path(config.data_root) / task / name for task in config.tasks
                     for name in ("x_train.npy", "y_train.npy", "x_test.npy", "y_test.npy")]

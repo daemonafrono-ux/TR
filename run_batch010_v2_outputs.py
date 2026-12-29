@@ -329,7 +329,8 @@ def live_job(batch, pid, trainer=None):
         return False
 
 
-def schedule(batch, plan, resume=False, *, dispatch=dispatchable, report=summarize, wait=None):
+def schedule(batch, plan, resume=False, *, dispatch=dispatchable, report=summarize, wait=None,
+             snapshot_fn=None):
     states = {seed: read(batch / f"seed{seed}/queue_status.json") for seed in plan["seeds"]}
     children, last_launch, streaks = {}, {}, {}
     for seed, st in states.items():
@@ -365,7 +366,7 @@ def schedule(batch, plan, resume=False, *, dispatch=dispatchable, report=summari
         if changed:
             report(batch)
         try:
-            snapshot = gpu_snapshot()
+            snapshot = (snapshot_fn or gpu_snapshot)()
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             streaks.clear()
             for st in states.values():

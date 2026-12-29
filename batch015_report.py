@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import math
 from pathlib import Path
+from typing import NamedTuple
 
 from run_data_v2_comparison import SUMMARY_LOCK, aggregate, read, result_row, write, write_csv
 from trcore.data import digest
@@ -18,14 +19,16 @@ SP, L1, L16, SHARED, R3, CODED = METHODS = (
     "A__shared_private_grouped_uv_coded",
 )
 LEGACY_METHODS = METHODS[:-1]
+R1 = "A__shared_private_grouped_uv_r1"
+SHARED_R3 = "A__ffn_cross_grouped_uv_r3"
 BASELINES = LEGACY_METHODS[1:]
-# Each baseline identifies one pair in paired_aggregate. The new pair measures
-# the effect of coding in the same direction as the other proposed-method deltas.
-PAIRS = tuple((SP, baseline) for baseline in BASELINES) + ((CODED, SP),)
+# Keep the four original comparisons and add the contrasts declared by each supplement.
+BASE_PAIRS = tuple((SP, baseline) for baseline in BASELINES)
 LABELS = {SP: "Shared-Private TR4", L1: "LoRA1", L16: "LoRA16",
           SHARED: "纯共享 TR4", R3: "Shared-Private TR3", CODED: "编码 SP-TR4"}
 # T5-base with the common time-series projection and frozen numeric output head.
-TRAINABLE_PARAMS = {SP: 452928, L1: 427776, L16: 6510336, SHARED: 443136, R3: 264768, CODED: 452928}
+TRAINABLE_PARAMS = {SP: 452928, L1: 427776, L16: 6510336, SHARED: 443136, R3: 264768, CODED: 452928,
+                    R1: 49728, SHARED_R3: 259008}
 METRICS = {
     "test_relative_error": "综合测试相对误差 ↓",
     "cwru-v4_f1": "CWRU 宏 F1 ↑", "cwru-v4_acc": "CWRU 准确率 (%) ↑",
@@ -34,20 +37,37 @@ METRICS = {
 }
 
 
+class SPVariant(NamedTuple):
+    method: str
+    label: str
+    description: str
+    adapter: str = SP
+    ablation_of: str | None = None
+
+    @property
+    def pair(self):
+        if self.ablation_of:
+            return self.ablation_of, self.method
+        return self.method, SP
+
+
+CODING = SPVariant(CODED, LABELS[CODED], "编码版只在跨编码器和解码器共享的 FFN 中使用固定的闭合符号编码。", CODED)
+
+
 def _check_method(cfg, method, count):
     if method in (L1, L16):
         rank = 1 if method == L1 else 16
         expected = dict(method=f"lora{rank}", lora_rank=rank, lora_alpha=2 * rank)
     else:
         expected = dict(method="matrix_tr", sharing="ffn_cross", compute="grouped_uv",
-                        tr_rank=3 if method == R3 else 4, task_layer_cores=False,
-                        layer_routing="none" if method == SHARED else "shared_private")
+                        tr_rank={R1: 1, R3: 3, SHARED_R3: 3}.get(method, 4), task_layer_cores=False,
+                        layer_routing="none" if method in (SHARED, SHARED_R3) else "shared_private")
     if (cfg.get("ffn_closure_code", "none") != ("stack_sign" if method == CODED else "none")
             or count != TRAINABLE_PARAMS[method] or any(cfg[k] != v for k, v in expected.items())):
         raise ValueError(f"Unexpected adapter or trainable parameter count for {method}")
 
 
-def _row(run, seed, method, gpu, job, plan, check_run=None):
+def _row(run, seed, method, gpu, job, plan, check_run=None, adapter=None):
     details = read(run / "experiment_summary.json")
     test = read(run / "test_metrics.json")
     best = details["best_checkpoint"]
@@ -69,7 +89,7 @@ def _row(run, seed, method, gpu, job, plan, check_run=None):
     cfg = read(run / "config.json")
     if check_run is not None:
         check_run(run, cfg)
-    _check_method(cfg, method, details["trainable_parameters"])
+    _check_method(cfg, adapter or method, details["trainable_parameters"])
     if (cfg["seed"] != int(seed) or cfg["split_seed"] != int(seed) or cfg["name"] != method
             or cfg["tasks"] != list(TASKS) or cfg["output_mode"] != "numeric_expectation"
             or digest(run / "validation_manifest.json") != lane["split_sha256"]):
@@ -102,35 +122,48 @@ def _stats(rows, key):
     return result
 
 
-def _queue_state(batch, seed, coded):
+def _queue_state(batch, seed, supplements):
     rel = f"seed{seed}/queue_status.json"
     state = read(batch / rel)
-    if coded is None:
-        return state
     # Keep the running five-method scheduler's state and report untouched.
-    # Only the supplemental queue owns coded jobs, including retries.
-    extra = read(coded / rel) if (coded / rel).is_file() else {}
-    for key in ("completed", "failed"):
-        state[key] = ([j for j in state[key] if j["method"] != CODED]
-                      + [j for j in extra.get(key, []) if j["method"] == CODED])
-    state["active_jobs"].pop(CODED, None)
-    if CODED in extra.get("active_jobs", {}):
-        state["active_jobs"][CODED] = extra["active_jobs"][CODED]
+    # Each supplemental queue owns only its variant jobs, including retries.
+    for variant, folder in supplements.items():
+        if folder == batch:
+            continue
+        extra = read(folder / rel) if (folder / rel).is_file() else {}
+        name = variant.method
+        for key in ("completed", "failed"):
+            state[key] = ([j for j in state[key] if j["method"] != name]
+                          + [j for j in extra.get(key, []) if j["method"] == name])
+        state["active_jobs"].pop(name, None)
+        if name in extra.get("active_jobs", {}):
+            state["active_jobs"][name] = extra["active_jobs"][name]
     return state
 
 
-def _collect(batch, plan, coded=None, *, check_run=None):
+def _variant_key(variant, variants):
+    # Preserve the single-variant JSON layout. With two variants both would
+    # otherwise use the same SP key and pool deltas from different methods.
+    return variant.pair[1] if len(variants) == 1 else variant.method
+
+
+def _collect(batch, plan, supplements=None, *, check_run=None):
+    supplements = supplements or {}
+    variants = tuple(supplements) or (CODING,)
+    adapters = {v.method: v.adapter for v in variants}
+    comparisons = (*BASE_PAIRS, *(v.pair for v in variants))
     methods = plan["methods"]
     expected = len(methods) * len(plan["seeds"])
-    if (plan["epochs"] != 100 or plan["tasks"] != list(TASKS) or tuple(methods) not in (LEGACY_METHODS, METHODS)
-            or (coded is not None and CODED not in methods)
+    if (plan["epochs"] != 100 or plan["tasks"] != list(TASKS)
+            or tuple(methods) not in (LEGACY_METHODS, (*LEGACY_METHODS, *adapters))
+            or (supplements and not set(adapters).issubset(methods))
             or plan["test_sizes"] != TEST_SIZES or set(plan["seeds"]) != {"7", "42", "3407", "2025"}
             or expected != plan["expected_runs"]
             or any(lane["order"] != methods for lane in plan["seeds"].values())):
         raise ValueError("Expected four seeds with matching method queues and full C-MAPSS")
     rows, failed, pairs = [], [], []
     for seed in plan["seeds"]:
-        state = _queue_state(batch, seed, coded)
+        state = _queue_state(batch, seed, supplements)
         done = {j["method"]: j for j in state["completed"]}
         errors = {j["method"]: j for j in state["failed"]}
         by_method = {}
@@ -142,7 +175,8 @@ def _collect(batch, plan, coded=None, *, check_run=None):
             job = done[method]
             gpu = job.get("gpu", state.get("gpu"))
             try:
-                row = _row(Path(job["run_dir"]), seed, method, gpu, job, plan, check_run)
+                row = _row(Path(job["run_dir"]), seed, method, gpu, job, plan, check_run,
+                           adapters.get(method, method))
                 if by_method and row["rul_reference"] != next(iter(by_method.values()))["rul_reference"]:
                     raise ValueError(f"Different RUL references for seed {seed}")
             except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -151,22 +185,28 @@ def _collect(batch, plan, coded=None, *, check_run=None):
                 continue
             rows.append(row)
             by_method[method] = row
-        for method, baseline in PAIRS:
+        for method, baseline in comparisons:
             if method in by_method and baseline in by_method:
                 pairs.append(dict(seed=int(seed), method=method, baseline=baseline,
                                   **{k: by_method[method][k] - by_method[baseline][k] for k in METRICS}))
+    paired = _stats([p for p in pairs if p["method"] == SP], "baseline")
+    for variant in variants:
+        method, baseline = variant.pair
+        subset = [p for p in pairs if p["method"] == method and p["baseline"] == baseline]
+        if subset:
+            paired[_variant_key(variant, variants)] = _stats(subset, "method")[method]
     return dict(complete=len(rows) == expected, finished=len(rows) + len(failed) == expected,
                 expected_runs=expected, completed_runs=len(rows), failed_runs=len(failed),
                 methods=methods, tasks=plan["tasks"], epochs=100, runs=rows, failed=failed,
-                aggregate=_stats(rows, "method"), paired_deltas=pairs, paired_aggregate=_stats(pairs, "baseline"))
+                aggregate=_stats(rows, "method"), paired_deltas=pairs, paired_aggregate=paired)
 
 
-def _table(stats, methods, prefix=""):
+def _table(stats, methods, prefix="", *, labels=LABELS):
     yield "| 方法 | 种子 | " + " | ".join(METRICS.values()) + " |"
     yield "|---|---|" + "---:|" * len(METRICS)
     for method in methods:
         values = stats.get(method, {})
-        label = prefix + LABELS[method]
+        label = prefix + labels[method]
         cells = [label, ", ".join(map(str, values.get("seeds", []))) or "—"]
         for key in METRICS:
             if key not in values:
@@ -184,12 +224,12 @@ def summarize(batch: Path) -> dict:
     def collect(plan):
         if plan.get("train_precision", "fp32") != "fp32":
             raise ValueError("Expected FP32 training for batch 015")
-        return _collect(batch, plan, coded)
+        return _collect(batch, plan, {CODING: coded} if coded else None)
 
     return _publish(coded or batch, collect, group="015")
 
 
-def _publish(output, collect, *, group, notes=()):
+def _publish(output, collect, *, group, notes=(), variants=(CODING,)):
     """Publish a serialized snapshot for the scheduler or a standalone refresh."""
     with SUMMARY_LOCK, (output / ".report.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -206,15 +246,25 @@ def _publish(output, collect, *, group, notes=()):
             "取值为 0 至 1。准确率按百分数表示。", "",
             "各 TR 方法均采用 ffn_cross 分组与 Grouped UV。相对 Shared-Private TR4，"
             "纯共享 TR4 仅去掉任务私有层核和门控，Shared-Private TR3 仅将秩从 4 降至 3。", "",
-            *_table(s["aggregate"], s["methods"]), "",
+            *_table(s["aggregate"], s["methods"], labels={**LABELS, **{v.method: v.label for v in variants}}), "",
         ]
-        if CODED in s["methods"]:
+        for variant in variants:
+            if variant.method not in s["methods"]:
+                continue
+            key = _variant_key(variant, variants)
+            reference = variant.ablation_of or SP
+            name = "原 SP-TR4" if reference == SP else LABELS[reference]
+            left, right = (name, variant.label) if variant.ablation_of else (variant.label, name)
+            subject = "编码版" if variant == CODING else left
+            count, base = TRAINABLE_PARAMS[variant.adapter], TRAINABLE_PARAMS[reference]
+            params = (f"两者均有 {base:,} 个可训练参数。" if count == base else
+                      f"{variant.label} 有 {count:,} 个可训练参数，{name} 有 {base:,} 个。")
             lines += [
-                "## 同种子差值 · 编码 SP-TR4 减去原 SP-TR4", "",
-                "两者均有 452,928 个可训练参数。编码版只在跨编码器和解码器共享的 FFN 中"
-                "使用固定的闭合符号编码。仅对双方均通过校验的种子计算差值。"
-                "误差为负或宏 F1、准确率为正时，编码版在对应指标上更好。准确率差值的单位为百分点。", "",
-                *_table(s["paired_aggregate"], (SP,), prefix="编码 SP-TR4 − "), "",
+                f"## 同种子差值 · {left} 减去{right}", "",
+                f"{params}{variant.description}仅对双方均通过校验的种子计算差值。"
+                f"误差为负或宏 F1、准确率为正时，{subject}在对应指标上更好。准确率差值的单位为百分点。", "",
+                *_table(s["paired_aggregate"], (key,), prefix=f"{left} − ",
+                        labels={key: variant.label if variant.ablation_of else LABELS[SP]}), "",
             ]
         lines += [
             "## 同种子差值 · Shared-Private TR4（SP）减去各对照方法", "",

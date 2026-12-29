@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,8 @@ from trcore.data import digest
 
 
 BATCH = ROOT / "save/016_CWRUv4_FullCMAPSS_TEPv4_BF16_P24_NoES100_EqualRel_A_4seeds"
+# The original scheduler owns only the five-method report.
+base_report = partial(summarize, include_dpcc=False)
 UPDATES = {"trcore/adapters.py", "trcore/config.py", "trcore/data.py", "trcore/model.py",
            "trcore/engine.py", "batch015_report.py", "batch016_report.py", "run_batch016.py",
            "run_batch015_full.py", "run_batch010_v2_outputs.py", "scripts/smoke_016.py", "README.md"}
@@ -125,7 +128,7 @@ def prepare(batch):
         write(stage / "group_config.json", plan)
         write(stage / "group_config.sha256.json", {"sha256": digest(stage / "group_config.json")})
         stage.rename(batch)
-    summarize(batch)
+    base_report(batch)
     print(f"Prepared {len(checks)} jobs in {batch}")
 
 
@@ -182,8 +185,9 @@ def wait_reason(plan, seed, st, old, gpu, elapsed):
         return "waiting_for_015_dispatch"
     jobs = {(ref, name): job for name, job in old["active_jobs"].items()}
     jobs.update({(batch, name): job for name, job in st["active_jobs"].items()})
-    limit = min(plan["concurrency_per_gpu"], st.get("parallel_limit", 5),
-                old.get("parallel_limit", 5) if old["active_jobs"] else 5)
+    cap = plan["concurrency_per_gpu"]
+    limit = min(cap, st.get("parallel_limit", cap),
+                old.get("parallel_limit", cap) if old["active_jobs"] else cap)
     if len(jobs) >= limit:
         return "waiting_for_slot"
     pids = set(gpu["pids"])
@@ -248,7 +252,7 @@ def run(batch, resume):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not Path(__file__).samefile(batch / "runtime/run_batch016.py"):
             raise ValueError("Run the frozen 016 launcher")
-        return queue.schedule(batch, verify(batch), resume=resume, dispatch=dispatchable, report=summarize)
+        return queue.schedule(batch, verify(batch), resume=resume, dispatch=dispatchable, report=base_report)
 
 
 def status(batch):
@@ -260,6 +264,10 @@ def status(batch):
               f"pending={len(queue.unfinished(old))} | 016 active={list(st['active_jobs'])} "
               f"pending={len(queue.unfinished(st))} done={len(st['completed'])} failed={len(st['failed'])} "
               f"{st.get('wait_reason', st['status'])}")
+        extra = batch / f"dpcc/seed{seed}/queue_status.json"
+        if extra.is_file():
+            dp = read(extra)
+            print(f"  DPCC-SP-TR4 {dp['status']} pid={dp.get('training_pid')}")
 
 
 def main():

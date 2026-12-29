@@ -9,7 +9,7 @@ from torch.nn import functional as F
 from transformers import T5ForConditionalGeneration, T5Tokenizer
 
 from .adapters import Execution, install_adapters
-from .config import CMAPSS_TASKS, LORA_RANKS
+from .config import CMAPSS_TASKS, LORA_RANKS, SMALL_METHODS
 from .data import RUL_SCALES
 from .layer_routing import RegimeContextEncoder
 
@@ -118,6 +118,11 @@ class TimeSeriesModel(TrainableModel):
 
     def embeddings(self, batch):
         ts = self.ts_projection(batch["series"])
+        if self.settings.prompt_length == 0:
+            # Match the prompted torch.cat dtype (BF16 projection + FP32 embeddings)
+            # without looking up any tokens or changing the projected values.
+            dtype = torch.promote_types(ts.dtype, self.base.shared.weight.dtype)
+            return ts.to(dtype=dtype), ts.new_ones(ts.shape[:2], dtype=torch.long)
         text = self.base.shared(batch["input_ids"])
         embeddings = torch.cat([ts, text], dim=1)
         mask = torch.cat([batch["attention_mask"].new_ones(ts.shape[:2]), batch["attention_mask"]], dim=1)
@@ -205,6 +210,11 @@ class SharedLSTM(TrainableModel):
 
 
 def load_model(config, input_dim):
+    if config.method in SMALL_METHODS:
+        from .small_models import SmallJointModel
+        return SmallJointModel(config, input_dim), None
+    if config.method == "small_xgboost":
+        raise ValueError("Load the retained XGBoost booster instead of a PyTorch checkpoint")
     if config.method == "lstm":
         return SharedLSTM(config, input_dim), None
     dependency_info()

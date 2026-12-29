@@ -9,3 +9,4 @@ sentencepiece==0.2.1
 safetensors==0.7.0
 tokenizers==0.19.1
 huggingface-hub==0.25.2
+xgboost-cpu==3.2.0
